@@ -7,6 +7,7 @@ class LedgerError(Exception):
     status: int = 400
     code: str = "ledger_error"
     title: str = "Ledger error"
+    headers: dict[str, str] = {}  # noqa: RUF012 - class-level constant, never mutated
 
     def __init__(self, detail: str, **extra: Any) -> None:
         super().__init__(detail)
@@ -50,3 +51,31 @@ class IdempotencyKeyReused(LedgerError):
 
 class AlreadyReversed(LedgerError):
     status, code, title = 409, "already_reversed", "Transaction already reversed"
+
+
+class Unauthorized(LedgerError):
+    status, code, title = 401, "unauthorized", "Authentication required"
+    headers = {"WWW-Authenticate": 'Bearer realm="zerosum"'}  # noqa: RUF012
+
+
+class Forbidden(LedgerError):
+    status, code, title = 403, "forbidden", "Not allowed"
+
+
+# Timeouts. In every case the database transaction was rolled back, so nothing was written
+# and retrying with the same Idempotency-Key is safe. 503 + Retry-After tells clients so.
+class _RetryableTimeout(LedgerError):
+    status = 503
+    headers = {"Retry-After": "1"}  # noqa: RUF012
+
+
+class LockTimeout(_RetryableTimeout):
+    code, title = "lock_timeout", "Timed out waiting for a lock on a busy account"
+
+
+class StatementTimeout(_RetryableTimeout):
+    code, title = "statement_timeout", "Database statement timed out"
+
+
+class PoolTimeout(_RetryableTimeout):
+    code, title = "pool_timeout", "Timed out waiting for a database connection"
