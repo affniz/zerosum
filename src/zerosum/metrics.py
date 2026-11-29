@@ -50,3 +50,8 @@ class MetricsMiddleware:
             REQUEST_DURATION.labels(scope["method"], route, str(status)).observe(
                 time.perf_counter() - start
             )
+
+
+HOLDS_EXPIRED = Counter(
+    "ledger_holds_expired_total", "Pending holds released by the expiry sweeper"
+)

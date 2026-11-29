@@ -28,6 +28,10 @@ POST /transfers   Idempotency-Key: 6f1c...
 - **Tenant isolation the database enforces.** Every request authenticates with a hashed
   API key and only sees its own tenant's data. Composite foreign keys make cross-tenant
   entries impossible even from raw SQL.
+- **Pending transfers (holds).** Reserve funds now, then capture all or part, void, or
+  let them expire. Holds and transfers compete for one *available* balance, so held
+  money can't be spent twice. Expired holds are released by a sweeper in every API worker,
+  coordinated only by `FOR UPDATE SKIP LOCKED`.
 - **Bounded waiting.** Lock, statement, idle-transaction and connection-pool timeouts fail
   fast with a retry-safe `503` instead of letting a stuck account hang the service.
 - **Measured performance.** A load test that checks the ledger is still consistent
@@ -73,6 +77,20 @@ curl -s localhost:8000/accounts/$alice -H "authorization: Bearer $KEY" | jq .bal
 curl -s localhost:8000/admin/reconciliation -H 'authorization: Bearer dev-admin-token' | jq .ok   # true
 ```
 
+Reserve funds with a hold, then capture part of it (a $500 hotel pre-authorization that
+settles at $120):
+
+```bash
+hold=$(curl -s localhost:8000/holds -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: checkin-1' \
+  -d "{\"debit_account_id\":\"$alice\",\"credit_account_id\":\"$bob\",\"amount\":5000,\"currency\":\"USD\"}" | jq -r .id)
+curl -s localhost:8000/accounts/$alice -H "authorization: Bearer $KEY" | jq '{balance, available}'  # 7500, 2500
+
+curl -s localhost:8000/holds/$hold/post -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: checkout-1' -d '{"amount":1200}' | jq '{status, posted_amount}'
+curl -s localhost:8000/accounts/$alice -H "authorization: Bearer $KEY" | jq '{balance, available}'  # 6300, 6300
+```
+
 `make down` stops everything (data is kept in a Docker volume).
 
 ## API
@@ -91,6 +109,10 @@ need the operator token (`ADMIN_TOKEN`).
 | `POST /transactions` | Any balanced set of entries, e.g. a payment split with a fee. **Requires `Idempotency-Key`** |
 | `GET /transactions/{id}` | A transaction and its entries |
 | `POST /transactions/{id}/reversal` | Undo by posting the mirror image (at most once). **Requires `Idempotency-Key`** |
+| `POST /holds` | Reserve funds (`expires_in_seconds`, default 7 days). **Requires `Idempotency-Key`** |
+| `GET /holds/{id}` | A hold and its status: `pending`, `posted`, `voided` or `expired` |
+| `POST /holds/{id}/post` | Capture all or part (`amount`); the rest is released. **Requires `Idempotency-Key`** |
+| `POST /holds/{id}/void` | Release a pending hold (idempotent) |
 | `POST /admin/tenants` | Create a tenant and its first API key *(admin)* |
 | `POST /admin/tenants/{id}/api-keys` | Issue another key, e.g. to rotate *(admin)* |
 | `DELETE /admin/api-keys/{id}` | Revoke a key *(admin)* |
@@ -99,7 +121,8 @@ need the operator token (`ADMIN_TOKEN`).
 
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json`
 with a stable `code`, e.g. `insufficient_funds`, `idempotency_key_reused`,
-`already_reversed`, `currency_mismatch`, `unauthorized`, `lock_timeout`. Every `503`
+`already_reversed`, `currency_mismatch`, `hold_not_pending`, `hold_expired`,
+`exceeds_hold`, `unauthorized`, `lock_timeout`. Every `503`
 carries `Retry-After` and means nothing was written.
 
 ## How it stays correct
@@ -111,6 +134,9 @@ carries `Retry-After` and means nothing was written.
 | A retry or double-click moves money twice | `INSERT … ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`. Concurrent duplicates wait on the unique index, then replay |
 | One tenant touches another's money | Every query is scoped by tenant, and composite FKs `(account_id, tenant_id, currency)` / `(transaction_id, tenant_id)` reject cross-tenant entries even from raw SQL |
 | A stuck lock or slow query hangs requests | `lock_timeout` 2 s, `statement_timeout` 5 s, idle-in-transaction 10 s and pool-wait 5 s, each mapped to `503` + `Retry-After`. The transaction rolled back, so retrying with the same key is safe |
+| Held funds get spent anyway | The overdraft `CHECK` applies to `available` (posted balance minus pending outflows), so holds and transfers compete for one number |
+| A hold is captured twice, or posted after being voided | Row lock on the hold, plus a trigger that allows `pending → posted / voided / expired` exactly once with the terms frozen |
+| Two expiry sweepers release the same hold | `FOR UPDATE SKIP LOCKED` hands each expired hold to exactly one sweeper; pending totals can't go negative |
 | A leaked API key works forever | Keys are stored only as SHA-256 hashes and can be revoked; rotation means issuing a second key first |
 | A bug writes unbalanced entries | Deferred constraint triggers check debits = credits per currency at `COMMIT` |
 | Someone "fixes" history in psql | `UPDATE` / `DELETE` / `TRUNCATE` on entries and transactions raise. Corrections are reversals |
@@ -119,7 +145,7 @@ carries `Retry-After` and means nothing was written.
 
 ## Do the tests actually catch bugs?
 
-65 tests, all running against real Postgres (a throwaway database per test run). To make
+92 tests, all running against real Postgres (a throwaway database per test run). To make
 sure they test what they claim, I broke the implementation on purpose and confirmed the
 right tests fail:
 
@@ -130,9 +156,12 @@ right tests fail:
 | Swap the DB constraint for a read-then-check in Python | **25 of 50** $10 withdrawals succeed against a $100 balance. The random-traffic test ends with a wallet at **−1,178** |
 | Drop the tenant filter when reading accounts | `test_tenants_cannot_see_or_spend_each_others_money` fails: another tenant's balance is readable |
 | Drop the tenant filter when validating a transfer | The cross-tenant transfer is still blocked, by the database: `entries_account_tenant_currency_fkey` rejects it, and no money moves |
+| Leave the overdraft rule on `balance` instead of `available` | 4 hold tests fail: held funds become spendable |
+| Posting a hold forgets to release its pending amount | 5 hold tests fail, including reconciliation |
+| Drop the row lock when posting a hold | The double capture is *still* stopped by the database (pending-total CHECK and status trigger), but the losers get 500s instead of 409s, so 2 race tests fail |
 
 ```bash
-make test        # starts Postgres if needed, then runs pytest (~10 s)
+make test        # starts Postgres if needed, then runs pytest (~15 s)
 ```
 
 ## Benchmarks
@@ -184,14 +213,16 @@ What the numbers show:
 src/zerosum/
   migrations/0001_init.sql   schema, constraints, triggers: where the guarantees live
   migrations/0002_tenants.sql  tenants, API keys, tenant-scoped composite foreign keys
+  migrations/0003_holds.sql    pending totals, available balance, holds + state-machine trigger
   service.py                 posting, idempotency, locking, reconciliation
   tenants.py                 tenant + API-key management, cached key authentication
+  holds.py                   pending transfers: create, post, void, SKIP LOCKED expiry
   api.py                     FastAPI routes, problem+json errors, metrics endpoint
   schemas.py                 strict request/response models
   metrics.py                 pure-ASGI latency middleware + business counters
   migrate.py                 forward-only migrations behind an advisory lock
-tests/                       65 tests: API, auth/isolation, idempotency, concurrency,
-                             timeouts, raw-SQL attacks
+tests/                       92 tests: API, auth/isolation, holds, idempotency,
+                             concurrency, timeouts, raw-SQL attacks
 scripts/loadtest.py          multi-process load generator + post-run consistency check
 scripts/hot_row_probe.sh     MultiXact / wait-event probe for the hot-account case
 docs/DESIGN.md               decisions, trade-offs, and what I'd build next

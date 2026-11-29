@@ -23,6 +23,8 @@ class Settings:
     admin_token: str | None = None
     # Seconds an API-key lookup is cached per worker (= worst-case revocation delay).
     api_key_cache_ttl_s: float = 30.0
+    # How often each API worker sweeps expired holds (0 disables the sweeper).
+    hold_sweep_interval_s: float = 5.0
 
     @property
     def connection_options(self) -> str:
@@ -45,4 +47,5 @@ class Settings:
             idle_in_transaction_timeout_ms=int(env("DB_IDLE_IN_TX_TIMEOUT_MS", "10000")),
             admin_token=env("ADMIN_TOKEN") or None,
             api_key_cache_ttl_s=float(env("API_KEY_CACHE_TTL_S", "30")),
+            hold_sweep_interval_s=float(env("HOLD_SWEEP_INTERVAL_S", "5")),
         )

@@ -41,7 +41,7 @@ async def test_opposing_transfers_do_not_deadlock(ledger):
 
 
 async def test_unordered_row_locking_really_does_deadlock(ledger, pool):
-    """Documents why service._update_account_totals sorts account ids before locking:
+    """Documents why service.apply_account_deltas sorts account ids before locking:
     the same two UPDATEs in opposite orders deadlock, deterministically."""
     a = await ledger.account(normal_balance="debit")
     b = await ledger.account(normal_balance="debit")

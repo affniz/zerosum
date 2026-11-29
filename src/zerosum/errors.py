@@ -79,3 +79,15 @@ class StatementTimeout(_RetryableTimeout):
 
 class PoolTimeout(_RetryableTimeout):
     code, title = "pool_timeout", "Timed out waiting for a database connection"
+
+
+class HoldNotPending(LedgerError):
+    status, code, title = 409, "hold_not_pending", "Hold is no longer pending"
+
+
+class HoldExpired(LedgerError):
+    status, code, title = 409, "hold_expired", "Hold has expired"
+
+
+class ExceedsHold(LedgerError):
+    status, code, title = 422, "exceeds_hold", "Amount exceeds the held amount"

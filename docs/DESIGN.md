@@ -14,9 +14,9 @@ contention, and every claim is backed by a test or a measurement.**
 - History is immutable and auditable; any past balance can be reconstructed.
 - Reads of current balances are O(1).
 
-**Non-goals (for now)**: pending/two-phase transfers (holds), FX, and event streaming to
-downstream systems. §11 covers how each would fit in. (Authentication and multi-tenancy
-were added later; see §9.)
+**Non-goals (for now)**: FX and event streaming to downstream systems. §12 covers how
+they'd fit in. (Authentication and multi-tenancy were added later, see §9, and pending
+transfers after that, see §11.)
 
 ---
 
@@ -26,13 +26,17 @@ were added later; see §9.)
 tenants        id, name
 api_keys       id, tenant_id -> tenants, prefix, key_hash (unique), revoked_at
 accounts       id, tenant_id -> tenants, currency, normal_balance, allow_overdraft,
-               debits_posted, credits_posted, balance (generated)
+               debits_posted, credits_posted, balance (generated),
+               debits_pending, credits_pending, available (generated)
 transactions   id, tenant_id, idempotency_key (unique per tenant), request_fingerprint,
                description, metadata, reverses_transaction_id (unique, same tenant),
                created_at
 entries        id, tenant_id, (transaction_id, tenant_id) -> transactions,
                (account_id, tenant_id, currency) -> accounts,
                direction, amount > 0, created_at
+holds          id, tenant_id, idempotency_key (unique per tenant), debit/credit account
+               (same tenant + currency, deferred FKs), amount, status, expires_at,
+               posted_amount, posted_transaction_id -> transactions (unique)
 ```
 
 - **Double entry.** A transaction is a set of entries whose debits equal credits *per
@@ -67,6 +71,9 @@ them. `tests/test_database_invariants.py` bypasses the app and attacks the schem
 | Account identity fixed, totals monotonic | – | `accounts_guard_update` trigger | `test_account_identity_and_totals_cannot_be_rewound` |
 | A transaction is reversed at most once | – | `UNIQUE (reverses_transaction_id)` | `test_reversal_restores_balances_and_can_only_happen_once` |
 | One request per idempotency key does the work | `ON CONFLICT DO NOTHING` + fingerprint | `UNIQUE (tenant_id, idempotency_key)` | `test_concurrent_duplicates_execute_exactly_once` |
+| Held funds can't be spent twice | – | `CHECK (allow_overdraft OR available >= 0)`, where `available` subtracts pending outflows | `test_holds_and_transfers_compete_for_one_available_balance` |
+| A hold resolves exactly once, and its terms never change | row lock on the hold | `holds_guard_update` trigger, state-shape CHECKs, `UNIQUE (posted_transaction_id)` | `test_concurrent_posts_capture_a_hold_exactly_once`, `test_hold_terms_are_immutable` |
+| Pending totals equal the open holds | – | `CHECK (… _pending >= 0)`, plus reconciliation | `test_concurrent_sweepers_release_each_hold_exactly_once` |
 
 The balance check is *deferred* because the header row and its entries are separate
 INSERTs. An immediate check would fail after the first entry. The `entries` trigger
@@ -313,11 +320,75 @@ any.
 
 ---
 
-## 11. What I'd build next
+## 11. Pending transfers (holds)
 
-- **Pending transfers (holds):** `pending → posted | voided`, with `debits_pending` /
-  `credits_pending` columns, so card-authorization-style flows reserve funds without
-  moving them.
+A hold reserves money without moving it, like a card authorization or a hotel deposit.
+It's created **pending**, then resolved exactly once: **posted** (captured, in full or in
+part, with any remainder released), **voided** (released by the client), or **expired**
+(released by the sweeper).
+
+**Pending totals, not pending entries.** A hold doesn't write entries. It adds its amount
+to the debit account's `debits_pending` and the credit account's `credits_pending`.
+Entries stay "money that has moved", so history, `as_of` balances and the original
+reconciliation all work unchanged. Posting a hold releases the pending amount and posts
+an ordinary transaction for the captured amount *in the same database transaction*, with
+one combined UPDATE per account.
+
+**Available balance.** `available` is a generated column: posted balance minus pending
+*outflows*. Pending inflows don't count until they're posted, which is the conservative
+choice. The overdraft constraint moved from `balance` to `available`. That one change is
+what makes holds safe under concurrency: holds and transfers both go through the same
+`UPDATE … CHECK`, so they compete for a single number and can't jointly spend the same
+money. `test_holds_and_transfers_compete_for_one_available_balance` fires 15 holds and 15
+transfers of $10 at a $100 balance, and exactly 10 succeed in any mix. Mutation check:
+leaving the constraint on `balance` makes 4 hold tests fail, because held funds become
+spendable.
+
+**Exactly-once resolution.** Posting and voiding lock the hold row (`FOR UPDATE`) and
+require `status = 'pending'`. Twenty concurrent captures with different keys produce one
+`200` and nineteen `409 hold_not_pending`. Ten post-vs-void races each have exactly one
+winner. The schema backs this up: a trigger allows only `pending → posted | voided |
+expired`, once, with the hold's terms frozen. CHECKs tie each status to its fields (only
+posted holds have a `posted_transaction_id`, etc.), and `credits_pending` / `debits_pending`
+can't go negative. Mutation check: with the row lock removed, the double capture still
+doesn't happen. The pending-total CHECK and the status trigger abort the losers, which get
+500s instead of clean 409s.
+
+**Idempotency.** Creating a hold claims `UNIQUE (tenant_id, idempotency_key)` on the
+`holds` table. Posting one claims a key on `transactions`, since posting creates a
+transaction, and replays by finding the hold whose `posted_transaction_id` is that
+transaction. Voiding needs no key because it's naturally idempotent: voiding a voided hold
+returns it unchanged. A hold replay returns the hold's *current* state, which may have
+been posted since. One limitation: hold keys and transaction keys live in different
+tables, so a client reusing one key for a hold and for a transfer gets both executed.
+
+**Deferred foreign keys, for a lock-order reason.** The hold row is inserted first,
+because that INSERT is what claims the idempotency key. Then the account rows are locked.
+An immediate FK check on that insert would take `KEY SHARE` locks on the accounts
+*before* this transaction holds their update locks, which is exactly the MultiXact
+pattern from §5. So the hold's account FKs are `DEFERRABLE INITIALLY DEFERRED`. They're
+checked at `COMMIT`, when this transaction already holds the stronger locks and the check
+costs nothing.
+
+**Expiry with `SKIP LOCKED`.** Every API worker runs a sweeper every 5 s
+(`HOLD_SWEEP_INTERVAL_S`). It claims up to 500 expired holds with
+`FOR UPDATE SKIP LOCKED`, releases them with one aggregated, id-ordered UPDATE per
+account, and marks them expired. With `SKIP LOCKED`, concurrent sweepers take *disjoint*
+batches instead of queueing behind each other, so there's no leader election or job
+scheduler to run. A test runs four sweepers over 60 expired holds: the batches add up to
+exactly 60, and pending totals end at zero. Without `SKIP LOCKED` the result is still
+correct, because locked rows are re-checked after waiting, but sweepers serialize. So
+`SKIP LOCKED` buys throughput, not correctness. A hold whose expiry has passed can't be
+posted (`409 hold_expired`) even before the sweeper reaches it.
+
+**Lock order.** Everything follows one order: idempotency key (unique index) → hold row →
+account rows by id. Transfers take only account rows, in the same order, so the new paths
+can't form a cycle with the old ones.
+
+---
+
+## 12. What I'd build next
+
 - **Outbox for events:** write `ledger_events` in the same transaction and stream them out
   with a relay or logical replication (CDC). This gives at-least-once delivery without
   dual writes.

@@ -76,6 +76,31 @@ class ReversalCreate(_Input):
     description: Description | None = None
 
 
+MAX_HOLD_SECONDS = 30 * 24 * 3600
+
+
+class HoldCreate(_WithMetadata):
+    debit_account_id: UUID
+    credit_account_id: UUID
+    amount: Amount
+    currency: Currency
+    expires_in_seconds: Annotated[int, Field(strict=True, ge=1, le=MAX_HOLD_SECONDS)] = (
+        7 * 24 * 3600
+    )
+
+    @model_validator(mode="after")
+    def _distinct_accounts(self) -> "HoldCreate":
+        if self.debit_account_id == self.credit_account_id:
+            raise ValueError("debit_account_id and credit_account_id must differ")
+        return self
+
+
+class HoldPost(_Input):
+    amount: Amount | None = Field(
+        default=None, description="Amount to capture. Defaults to the full hold."
+    )
+
+
 class TenantCreate(_Input):
     name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
 
@@ -92,8 +117,11 @@ class Account(BaseModel):
     normal_balance: Direction
     allow_overdraft: bool
     balance: int
+    available: int = Field(description="Balance minus pending outflows: what can be spent now.")
     debits_posted: int
     credits_posted: int
+    debits_pending: int
+    credits_pending: int
     created_at: datetime
 
 
@@ -151,6 +179,14 @@ class UnbalancedGroup(BaseModel):
     credits: int
 
 
+class PendingMismatch(BaseModel):
+    account_id: UUID
+    debits_pending: int
+    credits_pending: int
+    hold_debits: int
+    hold_credits: int
+
+
 class ReconciliationReport(BaseModel):
     ok: bool
     checked_at: datetime
@@ -158,6 +194,7 @@ class ReconciliationReport(BaseModel):
     entries_checked: int
     account_mismatches: list[AccountMismatch]
     unbalanced_transactions: list[UnbalancedGroup]
+    pending_mismatches: list[PendingMismatch]
 
 
 class Tenant(BaseModel):
@@ -178,3 +215,19 @@ class ApiKeyCreated(BaseModel):
 class TenantCreated(BaseModel):
     tenant: Tenant
     api_key: ApiKeyCreated
+
+
+class Hold(BaseModel):
+    id: UUID
+    debit_account_id: UUID
+    credit_account_id: UUID
+    currency: str
+    amount: int
+    status: Literal["pending", "posted", "voided", "expired"]
+    expires_at: datetime
+    posted_amount: int | None
+    posted_transaction_id: UUID | None
+    description: str | None
+    metadata: dict[str, Any]
+    created_at: datetime
+    resolved_at: datetime | None

@@ -35,7 +35,8 @@ _OPPOSITE: dict[str, Direction] = {"debit": "credit", "credit": "debit"}
 
 _ACCOUNT_COLUMNS = """
     id, name, currency, normal_balance, allow_overdraft,
-    debits_posted, credits_posted, balance, created_at
+    debits_posted, credits_posted, balance,
+    debits_pending, credits_pending, available, created_at
 """
 
 
@@ -187,62 +188,34 @@ async def post_transaction(
     (-> we proceed and do the work ourselves). Exactly one request ever does the work.
     Failed attempts roll back completely, so retrying a failed request re-executes it.
     """
-    _assert_balanced(entries)
+    assert_balanced(entries)
     try:
         async with conn.transaction():
-            cur = await conn.execute(
-                """
-                INSERT INTO transactions
-                    (tenant_id, idempotency_key, request_fingerprint, description, metadata,
-                     reverses_transaction_id)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
-                RETURNING id, description, metadata, reverses_transaction_id, created_at
-                """,
-                (
-                    tenant_id,
-                    idempotency_key,
-                    request_fingerprint,
-                    description,
-                    Jsonb(metadata or {}),
-                    reverses_transaction_id,
-                ),
+            header = await insert_transaction_header(
+                conn,
+                tenant_id,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+                description=description,
+                metadata=metadata,
+                reverses_transaction_id=reverses_transaction_id,
             )
-            header = await cur.fetchone()
             if header is None:
-                txn = await _replay(conn, tenant_id, idempotency_key, request_fingerprint)
+                txn = await replay_transaction(
+                    conn, tenant_id, idempotency_key, request_fingerprint
+                )
                 metrics.IDEMPOTENT_REPLAYS.inc()
                 return txn, True
 
-            await _check_accounts(conn, tenant_id, entries)
+            await check_accounts(conn, tenant_id, [(e.account_id, e.currency) for e in entries])
             # Take the account row locks *before* inserting entries. The entries' foreign key
             # makes Postgres take a KEY SHARE lock on each referenced account row; if this
             # transaction already holds the row's update lock that's free, but if not it has
             # to be merged with every concurrent locker into a MultiXact. On a hot account
             # the "lock last" order created ~6 MultiXacts per transfer and cut throughput
             # ~40% (see docs/DESIGN.md).
-            await _update_account_totals(conn, entries)
-            # One round-trip for all entries, and RETURNING gives us the response body
-            # without re-reading what we just wrote.
-            cur = await conn.execute(
-                """
-                INSERT INTO entries
-                    (tenant_id, transaction_id, account_id, currency, direction, amount)
-                SELECT %s, %s, e.account_id, e.currency, e.direction, e.amount
-                  FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::bigint[])
-                       AS e(account_id, currency, direction, amount)
-                RETURNING id, account_id, direction, amount, currency
-                """,
-                (
-                    tenant_id,
-                    header["id"],
-                    [e.account_id for e in entries],
-                    [e.currency for e in entries],
-                    [e.direction for e in entries],
-                    [e.amount for e in entries],
-                ),
-            )
-            posted = sorted(await cur.fetchall(), key=lambda row: row["id"])
+            await apply_account_deltas(conn, posting_deltas(entries))
+            posted = await insert_entries(conn, tenant_id, header["id"], entries)
         # COMMIT happened here; the deferred balance trigger ran as part of it.
     except pg_errors.UniqueViolation as exc:
         if exc.diag.constraint_name == "transactions_reversed_once":
@@ -293,7 +266,33 @@ async def reverse_transaction(
     )
 
 
-def _assert_balanced(entries: list[EntryInput]) -> None:
+# ---------------------------------------------------------------------------------------
+# Building blocks shared by transfers and holds (each must run inside a transaction)
+# ---------------------------------------------------------------------------------------
+@dataclass(slots=True)
+class AccountDelta:
+    """Signed changes to one account's totals. Posted totals only grow; pending ones also
+    shrink when a hold is released."""
+
+    debits_posted: int = 0
+    credits_posted: int = 0
+    debits_pending: int = 0
+    credits_pending: int = 0
+
+
+def posting_deltas(
+    entries: list[EntryInput], into: dict[UUID, AccountDelta] | None = None
+) -> dict[UUID, AccountDelta]:
+    deltas = into if into is not None else defaultdict(AccountDelta)
+    for e in entries:
+        if e.direction == "debit":
+            deltas[e.account_id].debits_posted += e.amount
+        else:
+            deltas[e.account_id].credits_posted += e.amount
+    return deltas
+
+
+def assert_balanced(entries: list[EntryInput]) -> None:
     if len(entries) < 2:
         raise UnbalancedTransaction("a transaction needs at least two entries")
     net: dict[str, int] = defaultdict(int)
@@ -305,7 +304,65 @@ def _assert_balanced(entries: list[EntryInput]) -> None:
         raise UnbalancedTransaction(f"debits must equal credits per currency ({detail})")
 
 
-async def _replay(
+async def insert_transaction_header(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    *,
+    idempotency_key: str,
+    request_fingerprint: str,
+    description: str | None,
+    metadata: dict[str, Any] | None,
+    reverses_transaction_id: UUID | None = None,
+) -> dict | None:
+    """Claim the idempotency key. Returns None if the key was already used."""
+    cur = await conn.execute(
+        """
+        INSERT INTO transactions
+            (tenant_id, idempotency_key, request_fingerprint, description, metadata,
+             reverses_transaction_id)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+        RETURNING id, description, metadata, reverses_transaction_id, created_at
+        """,
+        (
+            tenant_id,
+            idempotency_key,
+            request_fingerprint,
+            description,
+            Jsonb(metadata or {}),
+            reverses_transaction_id,
+        ),
+    )
+    return await cur.fetchone()
+
+
+async def insert_entries(
+    conn: AsyncConnection, tenant_id: UUID, transaction_id: UUID, entries: list[EntryInput]
+) -> list[dict]:
+    # One round-trip for all entries, and RETURNING gives us the response body without
+    # re-reading what we just wrote.
+    cur = await conn.execute(
+        """
+        INSERT INTO entries
+            (tenant_id, transaction_id, account_id, currency, direction, amount)
+        SELECT %s, %s, e.account_id, e.currency, e.direction, e.amount
+          FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::bigint[])
+               AS e(account_id, currency, direction, amount)
+        RETURNING id, account_id, direction, amount, currency
+        """,
+        (
+            tenant_id,
+            transaction_id,
+            [e.account_id for e in entries],
+            [e.currency for e in entries],
+            [e.direction for e in entries],
+            [e.amount for e in entries],
+        ),
+    )
+    return sorted(await cur.fetchall(), key=lambda row: row["id"])
+
+
+async def replay_transaction(
     conn: AsyncConnection, tenant_id: UUID, idempotency_key: str, request_fingerprint: str
 ) -> dict:
     cur = await conn.execute(
@@ -321,56 +378,60 @@ async def _replay(
     return await get_transaction(conn, tenant_id, existing["id"])
 
 
-async def _check_accounts(
-    conn: AsyncConnection, tenant_id: UUID, entries: list[EntryInput]
+async def check_accounts(
+    conn: AsyncConnection, tenant_id: UUID, accounts: list[tuple[UUID, str]]
 ) -> None:
-    """Friendly 404/422s up front (the composite foreign keys would reject these anyway).
-
-    Another tenant's account is indistinguishable from a missing one.
-    """
-    account_ids = list({e.account_id for e in entries})
+    """Friendly 404/422s up front for (account_id, currency) pairs. The composite foreign
+    keys would reject these anyway. Another tenant's account looks exactly like a missing
+    one."""
+    account_ids = list({account_id for account_id, _ in accounts})
     cur = await conn.execute(
         "SELECT id, currency FROM accounts WHERE id = ANY(%s) AND tenant_id = %s",
         (account_ids, tenant_id),
     )
     currency_of = {row["id"]: row["currency"] for row in await cur.fetchall()}
-    for e in entries:
-        if e.account_id not in currency_of:
-            raise NotFound(f"account {e.account_id} does not exist")
-        if currency_of[e.account_id] != e.currency:
+    for account_id, currency in accounts:
+        if account_id not in currency_of:
+            raise NotFound(f"account {account_id} does not exist")
+        if currency_of[account_id] != currency:
             raise CurrencyMismatch(
-                f"account {e.account_id} is denominated in {currency_of[e.account_id]}, "
-                f"not {e.currency}"
+                f"account {account_id} is denominated in {currency_of[account_id]}, not {currency}"
             )
 
 
-async def _update_account_totals(conn: AsyncConnection, entries: list[EntryInput]) -> None:
-    totals: dict[UUID, list[int]] = defaultdict(lambda: [0, 0])
-    for e in entries:
-        totals[e.account_id][0 if e.direction == "debit" else 1] += e.amount
-
-    # Lock account rows in one global order (by id). Two transfers touching the same pair
+async def apply_account_deltas(conn: AsyncConnection, deltas: dict[UUID, AccountDelta]) -> None:
+    # Lock account rows in one global order (by id). Two operations touching the same pair
     # of accounts in opposite directions then queue on the same first row instead of each
-    # holding one row and waiting for the other, so deadlocks cannot happen.
-    for account_id in sorted(totals):
-        debits, credits = totals[account_id]
+    # holding one row and waiting for the other, so deadlocks cannot happen. Transfers,
+    # holds and the expiry sweeper all come through here, so they share that order.
+    for account_id in sorted(deltas):
+        d = deltas[account_id]
         try:
             # The UPDATE takes the row lock and, under READ COMMITTED, re-reads the latest
-            # committed totals after waiting. accounts_no_overdraft is then checked against
-            # that fresh value, so there's no read-check-write race to get wrong.
+            # committed totals after waiting. accounts_no_overdraft (on the *available*
+            # balance) is then checked against that fresh value, so there's no
+            # read-check-write race to get wrong.
             await conn.execute(
                 """
                 UPDATE accounts
-                   SET debits_posted = debits_posted + %s,
-                       credits_posted = credits_posted + %s
+                   SET debits_posted   = debits_posted   + %s,
+                       credits_posted  = credits_posted  + %s,
+                       debits_pending  = debits_pending  + %s,
+                       credits_pending = credits_pending + %s
                  WHERE id = %s
                 """,
-                (debits, credits, account_id),
+                (
+                    d.debits_posted,
+                    d.credits_posted,
+                    d.debits_pending,
+                    d.credits_pending,
+                    account_id,
+                ),
             )
         except pg_errors.CheckViolation as exc:
             if exc.diag.constraint_name == "accounts_no_overdraft":
                 raise InsufficientFunds(
-                    f"account {account_id} has insufficient funds",
+                    f"account {account_id} has insufficient available funds",
                     account_id=str(account_id),
                 ) from exc
             raise
@@ -380,7 +441,8 @@ async def _update_account_totals(conn: AsyncConnection, entries: list[EntryInput
 # Reconciliation
 # ---------------------------------------------------------------------------------------
 async def reconcile(conn: AsyncConnection) -> dict:
-    """Prove the cached account totals match the entry log and every transaction balances.
+    """Prove the cached account totals match the entry log, every transaction balances,
+    and pending totals match the open holds.
 
     Admin-only and cross-tenant. Runs in one REPEATABLE READ snapshot so concurrent writes
     can't cause false alarms between the individual checks. It scans every entry, so it
@@ -421,6 +483,30 @@ async def reconcile(conn: AsyncConnection) -> dict:
             """
         )
         unbalanced = await cur.fetchall()
+        # Pending totals must equal the sum of each account's still-open holds.
+        cur = await conn.execute(
+            """
+            WITH open_holds AS (
+                SELECT debit_account_id AS account_id, amount AS debits, 0 AS credits
+                  FROM holds WHERE status = 'pending'
+                UNION ALL
+                SELECT credit_account_id, 0, amount
+                  FROM holds WHERE status = 'pending'
+            ), totals AS (
+                SELECT account_id, sum(debits) AS debits, sum(credits) AS credits
+                  FROM open_holds GROUP BY account_id
+            )
+            SELECT a.id AS account_id,
+                   a.debits_pending, a.credits_pending,
+                   coalesce(t.debits, 0)::bigint  AS hold_debits,
+                   coalesce(t.credits, 0)::bigint AS hold_credits
+              FROM accounts a
+              LEFT JOIN totals t ON t.account_id = a.id
+             WHERE a.debits_pending  <> coalesce(t.debits, 0)
+                OR a.credits_pending <> coalesce(t.credits, 0)
+            """
+        )
+        pending_mismatches = await cur.fetchall()
         cur = await conn.execute(
             """
             SELECT (SELECT count(*) FROM accounts) AS accounts_checked,
@@ -431,8 +517,9 @@ async def reconcile(conn: AsyncConnection) -> dict:
         counts = await cur.fetchone()
 
     return {
-        "ok": not account_mismatches and not unbalanced,
+        "ok": not account_mismatches and not unbalanced and not pending_mismatches,
         **counts,
         "account_mismatches": account_mismatches,
         "unbalanced_transactions": unbalanced,
+        "pending_mismatches": pending_mismatches,
     }
