@@ -1,6 +1,9 @@
 """HTTP layer. Run with:  uvicorn --factory zerosum.api:create_app"""
 
+import asyncio
+import contextlib
 import hmac
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,7 +23,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from psycopg_pool import PoolTimeout as PgPoolTimeout
 
-from . import __version__, metrics, service, tenants
+from . import __version__, holds, metrics, service, tenants
 from .config import Settings
 from .errors import (
     Forbidden,
@@ -38,6 +41,9 @@ from .schemas import (
     ApiKeyCreated,
     Balance,
     EntryPage,
+    Hold,
+    HoldCreate,
+    HoldPost,
     ReconciliationReport,
     ReversalCreate,
     TenantCreate,
@@ -47,6 +53,8 @@ from .schemas import (
     TransferCreate,
 )
 from .service import EntryInput
+
+log = logging.getLogger("zerosum")
 
 PROBLEM_JSON = "application/problem+json"
 REPLAY_HEADER = "Idempotent-Replayed"
@@ -239,6 +247,67 @@ async def reverse_transaction(
     return txn
 
 
+# --- pending transfers (holds) -----------------------------------------------------------
+@router.post("/holds", status_code=201, response_model=Hold, tags=["holds"])
+async def create_hold(
+    body: HoldCreate,
+    response: Response,
+    conn: Conn,
+    tenant: Tenant,
+    idempotency_key: IdempotencyKey = None,
+) -> dict:
+    """Reserve funds: the debit account's *available* balance drops now, nothing moves yet.
+
+    Post it to capture (all or part), void it to release, or let it expire.
+    A replay returns the hold's current state.
+    """
+    hold, replayed = await holds.create_hold(
+        conn,
+        tenant,
+        idempotency_key=_require_key(idempotency_key),
+        request_fingerprint=service.fingerprint("hold", body.model_dump(mode="json")),
+        **body.model_dump(),
+    )
+    _mark_replay(response, replayed)
+    return hold
+
+
+@router.get("/holds/{hold_id}", response_model=Hold, tags=["holds"])
+async def get_hold(hold_id: UUID, conn: Conn, tenant: Tenant) -> dict:
+    return await holds.get_hold(conn, tenant, hold_id)
+
+
+@router.post("/holds/{hold_id}/post", response_model=Hold, tags=["holds"])
+async def post_hold(
+    hold_id: UUID,
+    response: Response,
+    conn: Conn,
+    tenant: Tenant,
+    idempotency_key: IdempotencyKey = None,
+    body: HoldPost | None = None,
+) -> dict:
+    """Capture a pending hold. Any uncaptured remainder is released."""
+    body = body or HoldPost()
+    hold, replayed = await holds.post_hold(
+        conn,
+        tenant,
+        hold_id,
+        idempotency_key=_require_key(idempotency_key),
+        request_fingerprint=service.fingerprint(
+            "hold_post", {"hold_id": str(hold_id), **body.model_dump(mode="json")}
+        ),
+        amount=body.amount,
+    )
+    _mark_replay(response, replayed)
+    return hold
+
+
+@router.post("/holds/{hold_id}/void", response_model=Hold, tags=["holds"])
+async def void_hold(hold_id: UUID, conn: Conn, tenant: Tenant) -> dict:
+    """Release a pending hold. Naturally idempotent, so no Idempotency-Key is needed."""
+    return await holds.void_hold(conn, tenant, hold_id)
+
+
 # --- admin (operator) API -----------------------------------------------------------------
 @admin.post("/tenants", status_code=201, response_model=TenantCreated)
 async def create_tenant(body: TenantCreate, conn: Conn) -> dict:
@@ -317,6 +386,20 @@ async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResp
     )
 
 
+async def _sweep_expired_holds(pool: AsyncConnectionPool, interval_s: float) -> None:
+    """Runs in every API worker; SKIP LOCKED keeps concurrent sweepers out of each
+    other's way, so no leader election is needed."""
+    batch = 500
+    while True:
+        try:
+            async with pool.connection() as conn:
+                while await holds.expire_due(conn, batch_size=batch) == batch:
+                    pass  # a full batch means there may be more; keep going
+        except Exception:
+            log.exception("hold expiry sweep failed; retrying next interval")
+        await asyncio.sleep(interval_s)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
 
@@ -340,9 +423,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.pool = pool
         app.state.settings = settings
         app.state.authenticator = tenants.ApiKeyAuthenticator(settings.api_key_cache_ttl_s)
+        sweeper = (
+            asyncio.create_task(_sweep_expired_holds(pool, settings.hold_sweep_interval_s))
+            if settings.hold_sweep_interval_s > 0
+            else None
+        )
         try:
             yield
         finally:
+            if sweeper:
+                sweeper.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sweeper
             await pool.close()
 
     app = FastAPI(

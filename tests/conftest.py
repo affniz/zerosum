@@ -29,6 +29,7 @@ def make_settings(database_url: str, **overrides) -> Settings:
         "pool_max_size": 20,
         "admin_token": ADMIN_TOKEN,
         "api_key_cache_ttl_s": 0,  # so revocation is observable immediately
+        "hold_sweep_interval_s": 0,  # tests call holds.expire_due() explicitly
     }
     return Settings(database_url=database_url, **(defaults | overrides))
 
@@ -169,6 +170,40 @@ class Ledger:
             },
             headers={"Idempotency-Key": key or str(uuid.uuid4())},
         )
+
+    async def hold(
+        self,
+        debit: str,
+        credit: str,
+        amount: int,
+        *,
+        currency: str = "USD",
+        key: str | None = None,
+        **extra,
+    ) -> httpx.Response:
+        return await self.client.post(
+            "/holds",
+            json={
+                "debit_account_id": debit,
+                "credit_account_id": credit,
+                "amount": amount,
+                "currency": currency,
+                **extra,
+            },
+            headers={"Idempotency-Key": key or str(uuid.uuid4())},
+        )
+
+    async def post_hold(
+        self, hold_id: str, *, amount: int | None = None, key: str | None = None
+    ) -> httpx.Response:
+        return await self.client.post(
+            f"/holds/{hold_id}/post",
+            json={} if amount is None else {"amount": amount},
+            headers={"Idempotency-Key": key or str(uuid.uuid4())},
+        )
+
+    async def void_hold(self, hold_id: str) -> httpx.Response:
+        return await self.client.post(f"/holds/{hold_id}/void")
 
     async def get_account(self, account_id: str) -> dict:
         r = await self.client.get(f"/accounts/{account_id}")
