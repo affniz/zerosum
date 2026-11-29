@@ -1,0 +1,408 @@
+"""Core ledger operations.
+
+Every function takes an open connection (autocommit mode, dict rows) and owns its own
+database transaction boundaries. The HTTP layer only translates requests and errors.
+"""
+
+import hashlib
+import json
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from psycopg import AsyncConnection
+from psycopg import errors as pg_errors
+from psycopg.types.json import Jsonb
+
+from . import metrics
+from .errors import (
+    AlreadyReversed,
+    CurrencyMismatch,
+    IdempotencyKeyReused,
+    InsufficientFunds,
+    NotFound,
+    UnbalancedTransaction,
+)
+
+Direction = Literal["debit", "credit"]
+_OPPOSITE: dict[str, Direction] = {"debit": "credit", "credit": "debit"}
+
+_ACCOUNT_COLUMNS = """
+    id, name, currency, normal_balance, allow_overdraft,
+    debits_posted, credits_posted, balance, created_at
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class EntryInput:
+    account_id: UUID
+    direction: Direction
+    amount: int
+    currency: str
+
+
+def fingerprint(operation: str, payload: Any) -> str:
+    """Stable hash of what a request asked for, used to detect idempotency-key reuse."""
+    canonical = json.dumps(
+        {"op": operation, "payload": payload},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------------------
+# Accounts
+# ---------------------------------------------------------------------------------------
+async def create_account(
+    conn: AsyncConnection,
+    *,
+    name: str,
+    currency: str,
+    normal_balance: Direction,
+    allow_overdraft: bool,
+) -> dict:
+    cur = await conn.execute(
+        f"""
+        INSERT INTO accounts (name, currency, normal_balance, allow_overdraft)
+        VALUES (%s, %s, %s, %s)
+        RETURNING {_ACCOUNT_COLUMNS}
+        """,
+        (name, currency, normal_balance, allow_overdraft),
+    )
+    return await cur.fetchone()
+
+
+async def get_account(conn: AsyncConnection, account_id: UUID) -> dict:
+    cur = await conn.execute(
+        f"SELECT {_ACCOUNT_COLUMNS} FROM accounts WHERE id = %s", (account_id,)
+    )
+    account = await cur.fetchone()
+    if account is None:
+        raise NotFound(f"account {account_id} does not exist")
+    return account
+
+
+async def balance_as_of(conn: AsyncConnection, account_id: UUID, as_of: datetime) -> dict:
+    """Balance at a point in time, recomputed from the immutable entry log."""
+    account = await get_account(conn, account_id)
+    cur = await conn.execute(
+        """
+        SELECT coalesce(sum(CASE WHEN direction = %s THEN amount ELSE -amount END), 0)::bigint
+               AS balance
+          FROM entries
+         WHERE account_id = %s AND created_at <= %s
+        """,
+        (account["normal_balance"], account_id, as_of),
+    )
+    row = await cur.fetchone()
+    return {
+        "account_id": account_id,
+        "currency": account["currency"],
+        "balance": row["balance"],
+        "as_of": as_of,
+    }
+
+
+async def list_entries(
+    conn: AsyncConnection, account_id: UUID, *, limit: int, before: int | None
+) -> dict:
+    """An account's entries, newest first, with keyset (not OFFSET) pagination."""
+    await get_account(conn, account_id)
+    query = """
+        SELECT e.id, e.transaction_id, e.direction, e.amount, e.currency, e.created_at,
+               t.description
+          FROM entries e
+          JOIN transactions t ON t.id = e.transaction_id
+         WHERE e.account_id = %s {cursor}
+         ORDER BY e.id DESC
+         LIMIT %s
+    """
+    # Two static query shapes rather than "(%s IS NULL OR e.id < %s)", which defeats the
+    # index once psycopg switches to a generic prepared plan.
+    if before is None:
+        cur = await conn.execute(query.format(cursor=""), (account_id, limit + 1))
+    else:
+        cur = await conn.execute(
+            query.format(cursor="AND e.id < %s"), (account_id, before, limit + 1)
+        )
+    rows = await cur.fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {"data": rows, "next_cursor": str(rows[-1]["id"]) if has_more else None}
+
+
+# ---------------------------------------------------------------------------------------
+# Transactions
+# ---------------------------------------------------------------------------------------
+async def get_transaction(conn: AsyncConnection, transaction_id: UUID) -> dict:
+    cur = await conn.execute(
+        """
+        SELECT id, description, metadata, reverses_transaction_id, created_at
+          FROM transactions WHERE id = %s
+        """,
+        (transaction_id,),
+    )
+    txn = await cur.fetchone()
+    if txn is None:
+        raise NotFound(f"transaction {transaction_id} does not exist")
+    cur = await conn.execute(
+        """
+        SELECT id, account_id, direction, amount, currency
+          FROM entries WHERE transaction_id = %s ORDER BY id
+        """,
+        (transaction_id,),
+    )
+    return {**txn, "entries": await cur.fetchall()}
+
+
+async def post_transaction(
+    conn: AsyncConnection,
+    *,
+    idempotency_key: str,
+    request_fingerprint: str,
+    entries: list[EntryInput],
+    description: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    reverses_transaction_id: UUID | None = None,
+) -> tuple[dict, bool]:
+    """Atomically post a balanced set of entries. Returns (transaction, replayed).
+
+    Idempotency: the header row is inserted first with ON CONFLICT DO NOTHING on the key.
+    If another request with the same key is in flight, Postgres makes this INSERT wait on
+    the unique index until that request commits (-> we replay its result) or rolls back
+    (-> we proceed and do the work ourselves). Exactly one request ever does the work.
+    Failed attempts roll back completely, so retrying a failed request re-executes it.
+    """
+    _assert_balanced(entries)
+    try:
+        async with conn.transaction():
+            cur = await conn.execute(
+                """
+                INSERT INTO transactions
+                    (idempotency_key, request_fingerprint, description, metadata,
+                     reverses_transaction_id)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                RETURNING id, description, metadata, reverses_transaction_id, created_at
+                """,
+                (
+                    idempotency_key,
+                    request_fingerprint,
+                    description,
+                    Jsonb(metadata or {}),
+                    reverses_transaction_id,
+                ),
+            )
+            header = await cur.fetchone()
+            if header is None:
+                txn = await _replay(conn, idempotency_key, request_fingerprint)
+                metrics.IDEMPOTENT_REPLAYS.inc()
+                return txn, True
+
+            await _check_accounts(conn, entries)
+            # Take the account row locks *before* inserting entries. The entries' foreign key
+            # makes Postgres take a KEY SHARE lock on each referenced account row; if this
+            # transaction already holds the row's update lock that's free, but if not it has
+            # to be merged with every concurrent locker into a MultiXact. On a hot account
+            # the "lock last" order created ~6 MultiXacts per transfer and cut throughput
+            # ~40% (see docs/DESIGN.md).
+            await _update_account_totals(conn, entries)
+            # One round-trip for all entries, and RETURNING gives us the response body
+            # without re-reading what we just wrote.
+            cur = await conn.execute(
+                """
+                INSERT INTO entries (transaction_id, account_id, currency, direction, amount)
+                SELECT %s, e.account_id, e.currency, e.direction, e.amount
+                  FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::bigint[])
+                       AS e(account_id, currency, direction, amount)
+                RETURNING id, account_id, direction, amount, currency
+                """,
+                (
+                    header["id"],
+                    [e.account_id for e in entries],
+                    [e.currency for e in entries],
+                    [e.direction for e in entries],
+                    [e.amount for e in entries],
+                ),
+            )
+            posted = sorted(await cur.fetchall(), key=lambda row: row["id"])
+        # COMMIT happened here; the deferred balance trigger ran as part of it.
+    except pg_errors.UniqueViolation as exc:
+        if exc.diag.constraint_name == "transactions_reversed_once":
+            raise AlreadyReversed(
+                f"transaction {reverses_transaction_id} has already been reversed",
+                transaction_id=str(reverses_transaction_id),
+            ) from exc
+        raise
+    except pg_errors.CheckViolation as exc:
+        # Backstop: only reachable if application-level validation is ever wrong.
+        if exc.diag.constraint_name == "transactions_must_balance":
+            raise UnbalancedTransaction(exc.diag.message_primary or str(exc)) from exc
+        raise
+
+    metrics.TRANSACTIONS_POSTED.inc()
+    return {**header, "entries": posted}, False
+
+
+async def reverse_transaction(
+    conn: AsyncConnection,
+    *,
+    transaction_id: UUID,
+    idempotency_key: str,
+    request_fingerprint: str,
+    description: str | None = None,
+) -> tuple[dict, bool]:
+    """Undo a transaction by posting its mirror image. History is never edited."""
+    original = await get_transaction(conn, transaction_id)
+    mirrored = [
+        EntryInput(
+            account_id=e["account_id"],
+            direction=_OPPOSITE[e["direction"]],
+            amount=e["amount"],
+            currency=e["currency"],
+        )
+        for e in original["entries"]
+    ]
+    return await post_transaction(
+        conn,
+        idempotency_key=idempotency_key,
+        request_fingerprint=request_fingerprint,
+        entries=mirrored,
+        description=description or f"Reversal of {transaction_id}",
+        metadata={"reversal_of": str(transaction_id)},
+        reverses_transaction_id=transaction_id,
+    )
+
+
+def _assert_balanced(entries: list[EntryInput]) -> None:
+    if len(entries) < 2:
+        raise UnbalancedTransaction("a transaction needs at least two entries")
+    net: dict[str, int] = defaultdict(int)
+    for e in entries:
+        net[e.currency] += e.amount if e.direction == "debit" else -e.amount
+    off = {currency: amount for currency, amount in net.items() if amount != 0}
+    if off:
+        detail = ", ".join(f"{c} off by {abs(a)}" for c, a in sorted(off.items()))
+        raise UnbalancedTransaction(f"debits must equal credits per currency ({detail})")
+
+
+async def _replay(conn: AsyncConnection, idempotency_key: str, request_fingerprint: str) -> dict:
+    cur = await conn.execute(
+        "SELECT id, request_fingerprint FROM transactions WHERE idempotency_key = %s",
+        (idempotency_key,),
+    )
+    existing = await cur.fetchone()
+    if existing["request_fingerprint"] != request_fingerprint:
+        raise IdempotencyKeyReused("this Idempotency-Key was already used for a different request")
+    return await get_transaction(conn, existing["id"])
+
+
+async def _check_accounts(conn: AsyncConnection, entries: list[EntryInput]) -> None:
+    """Friendly 404/422s up front (the composite foreign key would reject these anyway)."""
+    account_ids = list({e.account_id for e in entries})
+    cur = await conn.execute("SELECT id, currency FROM accounts WHERE id = ANY(%s)", (account_ids,))
+    currency_of = {row["id"]: row["currency"] for row in await cur.fetchall()}
+    for e in entries:
+        if e.account_id not in currency_of:
+            raise NotFound(f"account {e.account_id} does not exist")
+        if currency_of[e.account_id] != e.currency:
+            raise CurrencyMismatch(
+                f"account {e.account_id} is denominated in {currency_of[e.account_id]}, "
+                f"not {e.currency}"
+            )
+
+
+async def _update_account_totals(conn: AsyncConnection, entries: list[EntryInput]) -> None:
+    totals: dict[UUID, list[int]] = defaultdict(lambda: [0, 0])
+    for e in entries:
+        totals[e.account_id][0 if e.direction == "debit" else 1] += e.amount
+
+    # Lock account rows in one global order (by id). Two transfers touching the same pair
+    # of accounts in opposite directions then queue on the same first row instead of each
+    # holding one row and waiting for the other, so deadlocks cannot happen.
+    for account_id in sorted(totals):
+        debits, credits = totals[account_id]
+        try:
+            # The UPDATE takes the row lock and, under READ COMMITTED, re-reads the latest
+            # committed totals after waiting. accounts_no_overdraft is then checked against
+            # that fresh value, so there's no read-check-write race to get wrong.
+            await conn.execute(
+                """
+                UPDATE accounts
+                   SET debits_posted = debits_posted + %s,
+                       credits_posted = credits_posted + %s
+                 WHERE id = %s
+                """,
+                (debits, credits, account_id),
+            )
+        except pg_errors.CheckViolation as exc:
+            if exc.diag.constraint_name == "accounts_no_overdraft":
+                raise InsufficientFunds(
+                    f"account {account_id} has insufficient funds",
+                    account_id=str(account_id),
+                ) from exc
+            raise
+
+
+# ---------------------------------------------------------------------------------------
+# Reconciliation
+# ---------------------------------------------------------------------------------------
+async def reconcile(conn: AsyncConnection) -> dict:
+    """Prove the cached account totals match the entry log and every transaction balances.
+
+    Runs in one REPEATABLE READ snapshot so concurrent writes can't cause false alarms
+    between the individual checks.
+    """
+    async with conn.transaction():
+        await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        cur = await conn.execute(
+            """
+            WITH totals AS (
+                SELECT account_id,
+                       coalesce(sum(amount) FILTER (WHERE direction = 'debit'), 0)  AS debits,
+                       coalesce(sum(amount) FILTER (WHERE direction = 'credit'), 0) AS credits
+                  FROM entries
+                 GROUP BY account_id
+            )
+            SELECT a.id AS account_id,
+                   a.debits_posted, a.credits_posted,
+                   coalesce(t.debits, 0)::bigint  AS entry_debits,
+                   coalesce(t.credits, 0)::bigint AS entry_credits
+              FROM accounts a
+              LEFT JOIN totals t ON t.account_id = a.id
+             WHERE a.debits_posted  <> coalesce(t.debits, 0)
+                OR a.credits_posted <> coalesce(t.credits, 0)
+            """
+        )
+        account_mismatches = await cur.fetchall()
+        cur = await conn.execute(
+            """
+            SELECT transaction_id, currency,
+                   coalesce(sum(amount) FILTER (WHERE direction = 'debit'), 0)::bigint  AS debits,
+                   coalesce(sum(amount) FILTER (WHERE direction = 'credit'), 0)::bigint AS credits
+              FROM entries
+             GROUP BY transaction_id, currency
+            HAVING coalesce(sum(amount) FILTER (WHERE direction = 'debit'), 0)
+                <> coalesce(sum(amount) FILTER (WHERE direction = 'credit'), 0)
+            """
+        )
+        unbalanced = await cur.fetchall()
+        cur = await conn.execute(
+            """
+            SELECT (SELECT count(*) FROM accounts) AS accounts_checked,
+                   (SELECT count(*) FROM entries)  AS entries_checked,
+                   now() AS checked_at
+            """
+        )
+        counts = await cur.fetchone()
+
+    return {
+        "ok": not account_mismatches and not unbalanced,
+        **counts,
+        "account_mismatches": account_mismatches,
+        "unbalanced_transactions": unbalanced,
+    }

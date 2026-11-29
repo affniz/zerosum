@@ -1,0 +1,242 @@
+# Design notes
+
+This document explains the decisions behind the ledger and the alternatives I rejected.
+The short version: **the database enforces the invariants, row locks serialize
+contention, and every claim is backed by a test or a measurement.**
+
+---
+
+## 1. Goals and non-goals
+
+**Goals**
+- Money is never created, destroyed, or moved twice, under any concurrency or retry pattern.
+- Protected accounts can never go negative.
+- History is immutable and auditable; any past balance can be reconstructed.
+- Reads of current balances are O(1).
+
+**Non-goals (for v1)**: authentication and multi-tenancy, pending/two-phase transfers
+(holds), FX, and event streaming to downstream systems. §9 covers how each would fit in.
+
+---
+
+## 2. Data model
+
+```
+accounts       id, currency, normal_balance, allow_overdraft,
+               debits_posted, credits_posted, balance (generated)
+transactions   id, idempotency_key (unique), request_fingerprint, description,
+               metadata, reverses_transaction_id (unique), created_at
+entries        id, transaction_id -> transactions, (account_id, currency) -> accounts,
+               direction, amount > 0, created_at
+```
+
+- **Double entry.** A transaction is a set of entries whose debits equal credits *per
+  currency*. Moving money is never "subtract here, add there" as two separate operations.
+- **Normal balance.** Each account says which side increases it. A customer wallet is a
+  liability of the platform (credit-normal). The platform's bank account is an asset
+  (debit-normal). So a deposit is `debit cash / credit wallet` and both balances go up,
+  which is what an accountant expects. The transfer API names its sides
+  `debit_account_id` / `credit_account_id` for this reason: "from/to" stops making sense
+  once assets and liabilities appear on the same transfer.
+- **Integer minor units.** `bigint` cents, never floats. The API is strict: `10.0` and
+  `"10"` are rejected, not coerced. Amounts are capped at 10¹² minor units, so every
+  value is also a JavaScript-safe integer.
+- **UUIDv7 primary keys** (built into Postgres 18). They're time-ordered, so inserts land at
+  the right edge of the B-tree instead of scattering like random UUIDv4.
+
+---
+
+## 3. Where each invariant is enforced
+
+The application validates everything first so it can return precise errors. The database
+enforces the same rules anyway, so a buggy deploy or a manual `psql` session can't break
+them. `tests/test_database_invariants.py` bypasses the app and attacks the schema directly.
+
+| Invariant | Application | Database | Test |
+|---|---|---|---|
+| Transaction balances per currency, ≥ 2 entries | `_assert_balanced` | deferred constraint triggers on `transactions` and `entries`, checked at `COMMIT` | `test_unbalanced_entries_fail_at_commit`, `test_cannot_append_entries_to_a_committed_transaction` |
+| No overdraft on protected accounts | – (left to the DB on purpose, see §4) | `CHECK (allow_overdraft OR balance >= 0)` | `test_concurrent_withdrawals_cannot_overdraw` |
+| Entry currency = account currency | `_check_accounts` | composite FK `(account_id, currency) → accounts(id, currency)` | `test_entry_currency_must_match_account_currency` |
+| History is append-only | no update/delete code paths | `BEFORE UPDATE/DELETE/TRUNCATE` triggers raise | `test_history_is_append_only` |
+| Account identity fixed, totals monotonic | – | `accounts_guard_update` trigger | `test_account_identity_and_totals_cannot_be_rewound` |
+| A transaction is reversed at most once | – | `UNIQUE (reverses_transaction_id)` | `test_reversal_restores_balances_and_can_only_happen_once` |
+| One request per idempotency key does the work | `ON CONFLICT DO NOTHING` + fingerprint | `UNIQUE (idempotency_key)` | `test_concurrent_duplicates_execute_exactly_once` |
+
+The balance check is *deferred* because the header row and its entries are separate
+INSERTs. An immediate check would fail after the first entry. The `entries` trigger
+catches someone appending an entry to an already-committed transaction.
+
+---
+
+## 4. Concurrency: why an UPDATE with a CHECK beats a read-check-write
+
+The obvious implementation has a race:
+
+```python
+balance = SELECT balance FROM accounts WHERE id = $1     # two requests both read 100
+if balance < amount: raise InsufficientFunds              # both pass
+UPDATE accounts SET balance = balance - amount ...        # both write -> -10 overall
+```
+
+You can fix that with `SELECT ... FOR UPDATE` or `SERIALIZABLE` (which brings retry
+loops). This code does something simpler:
+
+```sql
+UPDATE accounts SET debits_posted = debits_posted + $1 WHERE id = $2;
+-- CHECK (allow_overdraft OR balance >= 0) is evaluated on the *new* row version
+```
+
+Under `READ COMMITTED`, an UPDATE that has to wait for another transaction's row lock
+re-reads the **latest committed** row version once it gets the lock (Postgres calls this
+EvalPlanQual), recomputes the new value from it, and then checks the constraint against
+the result. Locking, re-reading and validating happen in one statement, so the
+application has no race window to get wrong.
+
+**Evidence.** I mutated the code to use a read-then-write check in Python and removed the
+CHECK. The race test then let **25 of 50** concurrent $10 withdrawals through against a
+$100 balance, and the random-traffic test drove a wallet to **−1,178**. With the real
+implementation the result is exactly 10 successes and 40 rejections, every time.
+
+### Deadlocks and lock ordering
+
+A transfer locks two account rows. Run `A→B` and `B→A` at the same time and each can hold
+one row while waiting for the other. Postgres detects the cycle after `deadlock_timeout`
+(1 s) and kills one of them. The fix is a global lock order: `_update_account_totals`
+always updates accounts sorted by id, so every transaction queues on the same "first" row
+and no cycle can form.
+
+- `test_unordered_row_locking_really_does_deadlock` reproduces the deadlock
+  deterministically with raw SQL.
+- `test_opposing_transfers_do_not_deadlock` runs 200 interleaved opposing transfers. With
+  the `sorted()` removed it fails with `DeadlockDetected`; with it, all 200 succeed.
+
+I chose not to retry on deadlock. A retry loop would hide the bug rather than prevent it.
+
+---
+
+## 5. Lock ordering and MultiXacts: a failed optimization
+
+On a hot account, every transfer queues behind the row lock. So throughput is bounded by
+1 ÷ the time a transaction holds that lock. The first version took locks *before*
+inserting entries. "Take hot locks as late as possible" is standard advice, so I moved the
+`UPDATE accounts` after the `INSERT INTO entries`, to shrink the critical section.
+
+**It made hot-account throughput ~40% worse** (≈ 560 → ≈ 335 req/s across runs). Uniform
+traffic didn't change.
+
+The cause is the foreign key. Inserting an entry makes Postgres take a `FOR KEY SHARE` lock
+on the referenced account row. If the transaction already holds that row's
+`FOR NO KEY UPDATE` lock (from its own UPDATE), the share lock costs nothing. If it
+doesn't, the share lock must coexist with the other transactions locking that row, so
+Postgres records all of them in a **MultiXact**, a shared structure with its own SLRU
+cache and lock contention. I confirmed this with `scripts/hot_row_probe.sh`, which counts
+MultiXacts created and samples `pg_stat_activity` wait events:
+
+| Order | Throughput (2 hot accounts, 32 clients, probe running) | MultiXacts created | Top wait |
+|---|---:|---:|---|
+| entries, then lock rows | 170 req/s | **12,756** (~6 per transfer) | `Lock:transactionid` 350, `LWLock:BufferContent` 68 |
+| lock rows, then entries ✅ | 544 req/s | **0** | `Lock:transactionid` 217, `Lock:tuple` 93 |
+
+With locks first, what remains is plain row-lock queueing, which is inherent to a single
+hot row. Lessons: taking locks late is not automatically better when foreign keys point at
+the hot row, and it's worth measuring before trusting the textbook. The reasoning is now a
+comment in `post_transaction`.
+
+**If hot accounts mattered in production**, the next steps would be:
+1. **Sharded sub-accounts.** Split a hot account into N rows, pick one per transfer, and sum
+   them for reads. This removes the single-row bound.
+2. **Batching.** Post many transfers for the hot account in one database transaction, as
+   [TigerBeetle](https://tigerbeetle.com) does.
+3. Drop the FK to `accounts` on the hot path and rely on the reconciliation job. I'd do
+   this last, because it gives up a guarantee for speed.
+
+---
+
+## 6. Idempotency
+
+Every write takes an `Idempotency-Key` header. The key is stored on the transaction row
+itself (`UNIQUE`), so "did this request already happen?" and "record that it happened"
+are the same atomic INSERT:
+
+```sql
+INSERT INTO transactions (idempotency_key, request_fingerprint, ...)
+VALUES (...) ON CONFLICT (idempotency_key) DO NOTHING RETURNING ...
+```
+
+- **Nothing returned → replay.** Load the stored transaction and return it with
+  `Idempotent-Replayed: true`. The body is identical to the first response, which a test
+  asserts.
+- **Concurrent duplicates.** If the first request is still in flight, the INSERT waits on
+  the unique index until that transaction ends. If it committed, the duplicate replays.
+  If it rolled back, the duplicate goes ahead and does the work itself. No `409 in
+  progress` state and no locking table are needed: Postgres's unique index *is* the lock.
+  This is tested with 25 simultaneous identical requests: exactly one executes and all 25
+  return the same transaction.
+- **Key reuse with a different body** is a client bug, so it gets a `422` instead of a
+  silent replay of the wrong thing. The fingerprint is a SHA-256 of the *operation* plus
+  the canonical JSON body, so reusing a key across endpoints is caught too.
+- **Failures are not cached.** A rejected request (e.g. insufficient funds) rolls back
+  entirely, so a retry with the same key re-executes. Stripe caches error responses
+  instead. I chose this because for a balance-dependent rejection, retrying after a
+  top-up *should* work. `test_failed_attempts_are_not_cached...` pins this behaviour.
+
+**Trade-offs and limitations:**
+- Keys are global. In a multi-tenant system they'd be scoped `(tenant_id, key)`.
+- Keys are kept forever, since they *are* the transaction rows. That's cheap (one indexed
+  text column) and means a replay works years later, but a high-volume system might move
+  them to a separate table with a TTL.
+
+---
+
+## 7. Cached balances and reconciliation
+
+Balances come from `debits_posted` / `credits_posted` on the account row, updated in the
+same database transaction as the entries, so a current-balance read is O(1).
+The entries remain the source of truth:
+
+- `GET /accounts/{id}/balance?as_of=` recomputes a historical balance from entries, using
+  a covering index `(account_id, created_at) INCLUDE (direction, amount)`.
+- `GET /reconciliation` checks that every account's cached totals equal the sums of its
+  entries and that every transaction balances. It runs in a single
+  `REPEATABLE READ READ ONLY` snapshot. Without that, a transfer committing between two
+  of its queries could show up as a false mismatch. Every load-test run finishes by
+  calling it.
+
+A test deliberately corrupts an account's totals in a scratch database and checks that the
+mismatch is reported.
+
+*Rejected alternative: updating totals from a trigger on `entries`.* That makes drift
+impossible by construction, but it hides the lock order inside the database, where it
+depends on the order entries are inserted. I preferred keeping the lock order explicit in
+one Python function and detecting drift.
+
+---
+
+## 8. Reversals instead of edits
+
+Entries can't be updated or deleted. A mistake is corrected by `POST
+/transactions/{id}/reversal`, which posts the mirror image of the original entries.
+`UNIQUE (reverses_transaction_id)` makes a double reversal impossible even when two arrive
+concurrently with different keys. A reversal is an ordinary transaction, so it follows
+the overdraft rule too. If Bob already spent the money, reversing Alice's payment to him
+fails with `insufficient_funds` instead of putting Bob's wallet in the red.
+
+---
+
+## 9. What I'd build next
+
+- **Pending transfers (holds):** `pending → posted | voided`, with `debits_pending` /
+  `credits_pending` columns, so card-authorization-style flows reserve funds without
+  moving them.
+- **Outbox for events:** write `ledger_events` in the same transaction and stream them out
+  with a relay or logical replication (CDC). This gives at-least-once delivery without
+  dual writes.
+- **Least-privilege roles:** the app role gets `INSERT, SELECT` on `entries` and
+  `transactions` and nothing else, so immutability doesn't depend only on triggers.
+- **Partitioning `entries`** by month once it reaches hundreds of millions of rows.
+- **PgBouncer** in transaction-pooling mode once (instances × pool size) approaches
+  `max_connections`.
+- **Pagination consistency:** keyset pagination by entry id is stable, but a transaction
+  that commits late can get a lower id than one already returned. History pages don't
+  care. A change-feed consumer would need a commit-ordered sequence instead (e.g. from the
+  outbox).
