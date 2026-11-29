@@ -18,6 +18,19 @@ from zerosum.config import DEFAULT_DATABASE_URL, Settings
 from zerosum.migrate import migrate
 
 ADMIN_URL = os.environ.get("TEST_DATABASE_URL", DEFAULT_DATABASE_URL)
+ADMIN_TOKEN = "test-admin-token"
+ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+BASE_URL = "http://zerosum.test"
+
+
+def make_settings(database_url: str, **overrides) -> Settings:
+    defaults = {
+        "pool_min_size": 10,
+        "pool_max_size": 20,
+        "admin_token": ADMIN_TOKEN,
+        "api_key_cache_ttl_s": 0,  # so revocation is observable immediately
+    }
+    return Settings(database_url=database_url, **(defaults | overrides))
 
 
 @pytest.fixture(scope="session")
@@ -47,7 +60,7 @@ def database_url(make_database: Callable[[], str]) -> str:
 
 @pytest.fixture
 async def app(database_url: str):
-    app = create_app(Settings(database_url=database_url, pool_min_size=10, pool_max_size=20))
+    app = create_app(make_settings(database_url))
     async with app.router.lifespan_context(app):
         yield app
 
@@ -58,17 +71,45 @@ def pool(app):
 
 
 @pytest.fixture
-async def client(app) -> AsyncIterator[httpx.AsyncClient]:
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://ledger.test") as c:
+async def http(app) -> AsyncIterator[httpx.AsyncClient]:
+    """An unauthenticated client."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL) as c:
+        yield c
+
+
+async def create_tenant(http: httpx.AsyncClient, name: str = "tenant") -> dict:
+    """Returns {"tenant": {...}, "api_key": {..., "key": "zs_..."}}."""
+    r = await http.post("/admin/tenants", json={"name": name}, headers=ADMIN_HEADERS)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def authed_client(app, api_key: str) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url=BASE_URL,
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+
+
+@pytest.fixture
+async def tenant(http) -> dict:
+    return await create_tenant(http)
+
+
+@pytest.fixture
+async def client(app, tenant) -> AsyncIterator[httpx.AsyncClient]:
+    """A client authenticated as the `tenant` fixture's tenant."""
+    async with authed_client(app, tenant["api_key"]["key"]) as c:
         yield c
 
 
 class Ledger:
     """Thin helper over the HTTP API so tests read like scenarios."""
 
-    def __init__(self, client: httpx.AsyncClient) -> None:
+    def __init__(self, client: httpx.AsyncClient, tenant_id: str) -> None:
         self.client = client
+        self.tenant_id = tenant_id
         self._cash: dict[str, str] = {}
 
     async def account(
@@ -138,11 +179,11 @@ class Ledger:
         return (await self.get_account(account_id))["balance"]
 
     async def reconcile(self) -> dict:
-        r = await self.client.get("/reconciliation")
+        r = await self.client.get("/admin/reconciliation", headers=ADMIN_HEADERS)
         assert r.status_code == 200, r.text
         return r.json()
 
 
 @pytest.fixture
-def ledger(client: httpx.AsyncClient) -> Ledger:
-    return Ledger(client)
+def ledger(client: httpx.AsyncClient, tenant: dict) -> Ledger:
+    return Ledger(client, tenant["tenant"]["id"])

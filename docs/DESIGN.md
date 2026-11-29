@@ -14,19 +14,24 @@ contention, and every claim is backed by a test or a measurement.**
 - History is immutable and auditable; any past balance can be reconstructed.
 - Reads of current balances are O(1).
 
-**Non-goals (for v1)**: authentication and multi-tenancy, pending/two-phase transfers
-(holds), FX, and event streaming to downstream systems. §9 covers how each would fit in.
+**Non-goals (for now)**: pending/two-phase transfers (holds), FX, and event streaming to
+downstream systems. §11 covers how each would fit in. (Authentication and multi-tenancy
+were added later; see §9.)
 
 ---
 
 ## 2. Data model
 
 ```
-accounts       id, currency, normal_balance, allow_overdraft,
+tenants        id, name
+api_keys       id, tenant_id -> tenants, prefix, key_hash (unique), revoked_at
+accounts       id, tenant_id -> tenants, currency, normal_balance, allow_overdraft,
                debits_posted, credits_posted, balance (generated)
-transactions   id, idempotency_key (unique), request_fingerprint, description,
-               metadata, reverses_transaction_id (unique), created_at
-entries        id, transaction_id -> transactions, (account_id, currency) -> accounts,
+transactions   id, tenant_id, idempotency_key (unique per tenant), request_fingerprint,
+               description, metadata, reverses_transaction_id (unique, same tenant),
+               created_at
+entries        id, tenant_id, (transaction_id, tenant_id) -> transactions,
+               (account_id, tenant_id, currency) -> accounts,
                direction, amount > 0, created_at
 ```
 
@@ -56,11 +61,12 @@ them. `tests/test_database_invariants.py` bypasses the app and attacks the schem
 |---|---|---|---|
 | Transaction balances per currency, ≥ 2 entries | `_assert_balanced` | deferred constraint triggers on `transactions` and `entries`, checked at `COMMIT` | `test_unbalanced_entries_fail_at_commit`, `test_cannot_append_entries_to_a_committed_transaction` |
 | No overdraft on protected accounts | – (left to the DB on purpose, see §4) | `CHECK (allow_overdraft OR balance >= 0)` | `test_concurrent_withdrawals_cannot_overdraw` |
-| Entry currency = account currency | `_check_accounts` | composite FK `(account_id, currency) → accounts(id, currency)` | `test_entry_currency_must_match_account_currency` |
+| Entry currency = account currency | `_check_accounts` | composite FK `(account_id, tenant_id, currency) → accounts` | `test_entry_currency_must_match_account_currency` |
+| Entries, accounts and transactions share one tenant | tenant-scoped queries | composite FKs on `(…, tenant_id)` | `test_entries_cannot_touch_another_tenants_account`, `test_cannot_reverse_another_tenants_transaction` |
 | History is append-only | no update/delete code paths | `BEFORE UPDATE/DELETE/TRUNCATE` triggers raise | `test_history_is_append_only` |
 | Account identity fixed, totals monotonic | – | `accounts_guard_update` trigger | `test_account_identity_and_totals_cannot_be_rewound` |
 | A transaction is reversed at most once | – | `UNIQUE (reverses_transaction_id)` | `test_reversal_restores_balances_and_can_only_happen_once` |
-| One request per idempotency key does the work | `ON CONFLICT DO NOTHING` + fingerprint | `UNIQUE (idempotency_key)` | `test_concurrent_duplicates_execute_exactly_once` |
+| One request per idempotency key does the work | `ON CONFLICT DO NOTHING` + fingerprint | `UNIQUE (tenant_id, idempotency_key)` | `test_concurrent_duplicates_execute_exactly_once` |
 
 The balance check is *deferred* because the header row and its entries are separate
 INSERTs. An immediate check would fail after the first entry. The `entries` trigger
@@ -181,7 +187,8 @@ VALUES (...) ON CONFLICT (idempotency_key) DO NOTHING RETURNING ...
   top-up *should* work. `test_failed_attempts_are_not_cached...` pins this behaviour.
 
 **Trade-offs and limitations:**
-- Keys are global. In a multi-tenant system they'd be scoped `(tenant_id, key)`.
+- Keys are scoped per tenant, `UNIQUE (tenant_id, idempotency_key)`, so two customers can
+  both send `order-1001`.
 - Keys are kept forever, since they *are* the transaction rows. That's cheap (one indexed
   text column) and means a replay works years later, but a high-volume system might move
   them to a separate table with a TTL.
@@ -196,11 +203,12 @@ The entries remain the source of truth:
 
 - `GET /accounts/{id}/balance?as_of=` recomputes a historical balance from entries, using
   a covering index `(account_id, created_at) INCLUDE (direction, amount)`.
-- `GET /reconciliation` checks that every account's cached totals equal the sums of its
+- `GET /admin/reconciliation` checks that every account's cached totals equal the sums of its
   entries and that every transaction balances. It runs in a single
   `REPEATABLE READ READ ONLY` snapshot. Without that, a transfer committing between two
   of its queries could show up as a false mismatch. Every load-test run finishes by
-  calling it.
+  calling it. It's the one query allowed to run long: it lifts the per-connection
+  `statement_timeout` with `SET LOCAL` for its own transaction only.
 
 A test deliberately corrupts an account's totals in a scratch database and checks that the
 mismatch is reported.
@@ -223,7 +231,89 @@ fails with `insufficient_funds` instead of putting Bob's wallet in the red.
 
 ---
 
-## 9. What I'd build next
+## 9. Tenancy and authentication
+
+**Model.** A tenant owns accounts and transactions. Clients authenticate with
+`Authorization: Bearer zs_…`. Operators create tenants and keys through `/admin/*`, using
+a separate `ADMIN_TOKEN`. If that variable isn't set, the admin API is disabled.
+
+**API keys.** A key is `zs_` plus 256 random bits. Only its SHA-256 hash is stored, and the
+plaintext appears once, in the creation response. I didn't use bcrypt or argon2: those
+exist to slow down guessing *low-entropy* passwords, and a 256-bit random key can't be
+guessed either way. A fast hash keeps authentication a single indexed lookup. Keys can be
+revoked, and rotation is "issue a second key, deploy it, revoke the first", which a test
+covers.
+
+Lookups are cached per API worker for 30 s, so a request doesn't pay an extra query. The
+cost is that a revoked key keeps working for up to 30 s on each worker. A test documents
+that trade-off, and `API_KEY_CACHE_TTL_S=0` turns caching off. The admin token is compared
+with `hmac.compare_digest`. API keys don't need a constant-time comparison, because they're
+found by hash, never compared character by character.
+
+**Isolation, in two layers.**
+1. Every service query filters by the caller's tenant. Another tenant's resource gets a
+   `404` that's identical to a missing one, never a `403` that would confirm it exists.
+2. The schema makes cross-tenant data impossible even if a query forgets its filter.
+   Entries carry `tenant_id` and reference `(transaction_id, tenant_id)` and
+   `(account_id, tenant_id, currency)`. A reversal references
+   `(reverses_transaction_id, tenant_id)`.
+
+Mutation testing showed both layers working. Removing the tenant filter from account reads
+made the isolation test fail: another tenant's balance became readable. Removing it from
+transfer validation did *not* move any money. The composite FK rejected the entry, and the
+request failed with a 500 instead of a clean 404.
+
+**A regression found by measuring.** The first version also gave `transactions.tenant_id` a
+plain FK to `tenants`. Correctness tests all passed, but the load test fell from ~930 to
+~735 req/s. The cause was §5's problem in a new place. Each INSERT into `transactions` took
+a `KEY SHARE` lock on its tenant's row, and with every transfer in the load test belonging
+to one tenant, those locks merged into **7,824 MultiXacts in 10 seconds**. That FK is
+implied anyway: a transaction needs ≥ 2 entries, each entry must match the transaction's
+tenant and an account's tenant, and accounts reference `tenants`. So it was dropped, and
+the migration says why. Throughput went back to 936 req/s. A busy tenant is the normal
+case for a ledger, so this matters more in production than in the benchmark. The
+redundant single-column `entries → transactions` FK went too.
+
+**Migrating existing data.** `0002_tenants.sql` assigns pre-tenancy rows to a "legacy"
+tenant. `transactions` and `entries` are append-only, so the migration turns their guard
+triggers off for the backfill and back on before committing, all inside the migration's
+own transaction. I tested it against a database populated through the old API.
+
+**Not done:** Postgres row-level security as a third layer (it needs `SET LOCAL` of the
+tenant per transaction, and an admin role that bypasses it), per-tenant rate limits, and
+scoped keys (read-only keys, keys limited to certain accounts).
+
+---
+
+## 10. Timeouts
+
+Without limits, a transfer queued behind a locked account waits forever while holding a
+pooled connection, and enough of those take down the service. Every pooled connection is
+opened with:
+
+| Setting | Default | Bounds |
+|---|---:|---|
+| `lock_timeout` | 2 s | waiting for a row lock, e.g. a hot account or a stuck batch job |
+| `statement_timeout` | 5 s | any single query (also covers lock waits if `lock_timeout` is off) |
+| `idle_in_transaction_session_timeout` | 10 s | a session that opened a transaction and stopped, holding its locks |
+| pool wait (`DB_POOL_TIMEOUT_S`) | 5 s | waiting for a free connection when the pool is saturated |
+
+These are set as connection `options`, so they cost no extra round-trip per request. Each
+maps to `503` with `Retry-After: 1` and a specific `code` (`lock_timeout`,
+`statement_timeout`, `pool_timeout`). A 503 is honest here: the database transaction
+rolled back, so *nothing was written*, and retrying with the same `Idempotency-Key` is
+safe. `test_waiting_on_a_locked_account_fails_fast_and_is_safe_to_retry` holds an
+account's row lock from another session and checks four things: the transfer fails in
+~300 ms, the balance is untouched, and the same key then succeeds as a real execution,
+not a replay.
+
+`lock_timeout` (2 s) is deliberately longer than Postgres's `deadlock_timeout` (1 s), so a
+genuine deadlock is still reported as one. The sorted lock order means there shouldn't be
+any.
+
+---
+
+## 11. What I'd build next
 
 - **Pending transfers (holds):** `pending → posted | voided`, with `debits_pending` /
   `credits_pending` columns, so card-authorization-style flows reserve funds without

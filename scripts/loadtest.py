@@ -4,7 +4,9 @@
 
 Creates fresh wallets, funds them, hammers random transfers between them for --duration
 seconds, then checks: no 5xx, total money unchanged, no wallet negative, and
-/reconciliation reports the cached totals match the entry log.
+/admin/reconciliation reports the cached totals match the entry log.
+
+Each run creates its own tenant (via the admin API) and drives it with that tenant's key.
 
 Load is generated from several processes: a single Python process tops out at a few
 hundred req/s and would otherwise be the thing being benchmarked.
@@ -12,6 +14,7 @@ hundred req/s and would otherwise be the thing being benchmarked.
 
 import argparse
 import asyncio
+import os
 import random
 import statistics
 import sys
@@ -21,6 +24,12 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
 import httpx
+
+
+def _client(base_url: str, token: str, **kwargs) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        base_url=base_url, headers={"Authorization": f"Bearer {token}"}, **kwargs
+    )
 
 
 async def _post(client: httpx.AsyncClient, path: str, body: dict) -> dict:
@@ -63,6 +72,7 @@ def ms(seconds: float) -> str:
 
 async def _drive(
     base_url: str,
+    api_key: str,
     wallets: list[str],
     clients: int,
     start_at: float,
@@ -73,7 +83,7 @@ async def _drive(
     latencies: list[float] = []
     outcomes: Counter[str] = Counter()
     limits = httpx.Limits(max_connections=clients, max_keepalive_connections=clients)
-    async with httpx.AsyncClient(base_url=base_url, timeout=30, limits=limits) as client:
+    async with _client(base_url, api_key, timeout=30, limits=limits) as client:
         await asyncio.sleep(max(0.0, start_at - time.time()))  # all processes start together
         began = time.time()
         deadline = time.perf_counter() + duration
@@ -109,8 +119,10 @@ def _drive_process(*args: object) -> tuple[list[float], Counter[str], float, flo
     return asyncio.run(_drive(*args))  # type: ignore[arg-type]
 
 
-async def _verify(base_url: str, wallets: list[str]) -> tuple[list[int], dict]:
-    async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+async def _verify(
+    base_url: str, api_key: str, admin_token: str, wallets: list[str]
+) -> tuple[list[int], dict]:
+    async with _client(base_url, api_key, timeout=60) as client:
         sem = asyncio.Semaphore(32)
 
         async def balance(wallet: str) -> int:
@@ -118,18 +130,30 @@ async def _verify(base_url: str, wallets: list[str]) -> tuple[list[int], dict]:
                 return (await client.get(f"/accounts/{wallet}")).json()["balance"]
 
         balances = await asyncio.gather(*(balance(w) for w in wallets))
-        report = (await client.get("/reconciliation")).json()
+        report = (
+            await client.get(
+                "/admin/reconciliation", headers={"Authorization": f"Bearer {admin_token}"}
+            )
+        ).json()
     return list(balances), report
 
 
-async def _setup(base_url: str, accounts: int, initial: int) -> list[str]:
-    async with httpx.AsyncClient(base_url=base_url, timeout=30) as client:
-        return await setup(client, accounts, initial)
+async def _setup(
+    base_url: str, admin_token: str, accounts: int, initial: int
+) -> tuple[str, list[str]]:
+    async with _client(base_url, admin_token, timeout=30) as admin:
+        r = await admin.post("/admin/tenants", json={"name": f"loadtest-{uuid.uuid4().hex[:6]}"})
+        r.raise_for_status()
+        api_key = r.json()["api_key"]["key"]
+    async with _client(base_url, api_key, timeout=30) as client:
+        return api_key, await setup(client, accounts, initial)
 
 
 def run(args: argparse.Namespace) -> int:
     print(f"setting up {args.accounts} wallets ...", flush=True)
-    wallets = asyncio.run(_setup(args.base_url, args.accounts, args.initial_balance))
+    api_key, wallets = asyncio.run(
+        _setup(args.base_url, args.admin_token, args.accounts, args.initial_balance)
+    )
 
     procs = max(1, min(args.processes, args.concurrency))
     shares = [args.concurrency // procs + (i < args.concurrency % procs) for i in range(procs)]
@@ -144,6 +168,7 @@ def run(args: argparse.Namespace) -> int:
             pool.submit(
                 _drive_process,
                 args.base_url,
+                api_key,
                 wallets,
                 share,
                 start_at,
@@ -158,7 +183,7 @@ def run(args: argparse.Namespace) -> int:
     latencies = [x for r in results for x in r[0]]
     outcomes: Counter[str] = sum((r[1] for r in results), Counter())
     elapsed = max(r[3] for r in results) - min(r[2] for r in results)
-    balances, report = asyncio.run(_verify(args.base_url, wallets))
+    balances, report = asyncio.run(_verify(args.base_url, api_key, args.admin_token, wallets))
 
     total = len(latencies)
     q = statistics.quantiles(latencies, n=100, method="inclusive")
@@ -190,6 +215,11 @@ def run(args: argparse.Namespace) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--base-url", default="http://localhost:8000")
+    p.add_argument(
+        "--admin-token",
+        default=os.environ.get("ADMIN_TOKEN", "dev-admin-token"),
+        help="operator token, used to create the run's tenant (default: $ADMIN_TOKEN)",
+    )
     p.add_argument("--accounts", type=int, default=1000)
     p.add_argument("--concurrency", type=int, default=64)
     p.add_argument("--duration", type=float, default=30)

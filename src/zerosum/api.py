@@ -1,5 +1,6 @@
 """HTTP layer. Run with:  uvicorn --factory zerosum.api:create_app"""
 
+import hmac
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,21 +12,36 @@ from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Respons
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 from psycopg import AsyncConnection
+from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import PoolTimeout as PgPoolTimeout
 
-from . import __version__, metrics, service
+from . import __version__, metrics, service, tenants
 from .config import Settings
-from .errors import IdempotencyKeyMissing, LedgerError
+from .errors import (
+    Forbidden,
+    IdempotencyKeyMissing,
+    LedgerError,
+    LockTimeout,
+    PoolTimeout,
+    StatementTimeout,
+    Unauthorized,
+)
 from .schemas import (
     Account,
     AccountCreate,
+    ApiKeyCreate,
+    ApiKeyCreated,
     Balance,
     EntryPage,
     ReconciliationReport,
     ReversalCreate,
+    TenantCreate,
+    TenantCreated,
     Transaction,
     TransactionCreate,
     TransferCreate,
@@ -35,8 +51,6 @@ from .service import EntryInput
 PROBLEM_JSON = "application/problem+json"
 REPLAY_HEADER = "Idempotent-Replayed"
 
-router = APIRouter()
-
 
 async def get_conn(request: Request) -> AsyncIterator[AsyncConnection]:
     async with request.app.state.pool.connection() as conn:
@@ -44,6 +58,48 @@ async def get_conn(request: Request) -> AsyncIterator[AsyncConnection]:
 
 
 Conn = Annotated[AsyncConnection, Depends(get_conn)]
+
+# --- authentication ----------------------------------------------------------------------
+_api_key = HTTPBearer(
+    auto_error=False, scheme_name="ApiKey", description="Tenant API key: `Bearer zs_...`"
+)
+_admin_token = HTTPBearer(
+    auto_error=False, scheme_name="AdminToken", description="Operator token (ADMIN_TOKEN)"
+)
+
+
+async def require_tenant(
+    request: Request,
+    conn: Conn,
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_api_key)],
+) -> UUID:
+    """Resolve the caller's tenant. Every ledger route depends on this."""
+    if creds is None:
+        raise Unauthorized("send 'Authorization: Bearer <api key>'")
+    tenant_id = await request.app.state.authenticator.tenant_for(conn, creds.credentials)
+    if tenant_id is None:
+        raise Unauthorized("invalid or revoked API key")
+    return tenant_id
+
+
+def require_admin(
+    request: Request,
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_admin_token)],
+) -> None:
+    expected: str | None = request.app.state.settings.admin_token
+    if expected is None:
+        raise Forbidden("the admin API is disabled (ADMIN_TOKEN is not set)")
+    # Constant-time comparison: the admin token is a fixed secret, unlike API keys,
+    # which are looked up by hash.
+    if creds is None or not hmac.compare_digest(creds.credentials.encode(), expected.encode()):
+        raise Unauthorized("send 'Authorization: Bearer <admin token>'")
+
+
+Tenant = Annotated[UUID, Depends(require_tenant)]
+
+router = APIRouter(dependencies=[Depends(require_tenant)])
+admin = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
+public = APIRouter()
 IdempotencyKey = Annotated[
     str | None,
     Header(
@@ -66,45 +122,52 @@ def _mark_replay(response: Response, replayed: bool) -> None:
 
 # --- accounts ----------------------------------------------------------------------------
 @router.post("/accounts", status_code=201, response_model=Account, tags=["accounts"])
-async def create_account(body: AccountCreate, conn: Conn) -> dict:
-    return await service.create_account(conn, **body.model_dump())
+async def create_account(body: AccountCreate, conn: Conn, tenant: Tenant) -> dict:
+    return await service.create_account(conn, tenant, **body.model_dump())
 
 
 @router.get("/accounts/{account_id}", response_model=Account, tags=["accounts"])
-async def get_account(account_id: UUID, conn: Conn) -> dict:
-    return await service.get_account(conn, account_id)
+async def get_account(account_id: UUID, conn: Conn, tenant: Tenant) -> dict:
+    return await service.get_account(conn, tenant, account_id)
 
 
 @router.get("/accounts/{account_id}/balance", response_model=Balance, tags=["accounts"])
 async def get_balance(
     account_id: UUID,
     conn: Conn,
+    tenant: Tenant,
     as_of: Annotated[datetime | None, Query(description="ISO-8601 timestamp")] = None,
 ) -> dict:
     if as_of is None:
-        account = await service.get_account(conn, account_id)
+        account = await service.get_account(conn, tenant, account_id)
         return {**account, "account_id": account_id, "as_of": datetime.now().astimezone()}
-    return await service.balance_as_of(conn, account_id, as_of)
+    return await service.balance_as_of(conn, tenant, account_id, as_of)
 
 
 @router.get("/accounts/{account_id}/entries", response_model=EntryPage, tags=["accounts"])
 async def list_entries(
     account_id: UUID,
     conn: Conn,
+    tenant: Tenant,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     cursor: Annotated[int | None, Query(description="next_cursor from the last page")] = None,
 ) -> dict:
-    return await service.list_entries(conn, account_id, limit=limit, before=cursor)
+    return await service.list_entries(conn, tenant, account_id, limit=limit, before=cursor)
 
 
 # --- money movement ----------------------------------------------------------------------
 @router.post("/transfers", status_code=201, response_model=Transaction, tags=["transactions"])
 async def create_transfer(
-    body: TransferCreate, response: Response, conn: Conn, idempotency_key: IdempotencyKey = None
+    body: TransferCreate,
+    response: Response,
+    conn: Conn,
+    tenant: Tenant,
+    idempotency_key: IdempotencyKey = None,
 ) -> dict:
     """Move `amount` by debiting one account and crediting another."""
     txn, replayed = await service.post_transaction(
         conn,
+        tenant,
         idempotency_key=_require_key(idempotency_key),
         request_fingerprint=service.fingerprint("transfer", body.model_dump(mode="json")),
         entries=[
@@ -123,11 +186,13 @@ async def create_transaction(
     body: TransactionCreate,
     response: Response,
     conn: Conn,
+    tenant: Tenant,
     idempotency_key: IdempotencyKey = None,
 ) -> dict:
     """Post an arbitrary balanced set of entries, e.g. a payment split with a fee."""
     txn, replayed = await service.post_transaction(
         conn,
+        tenant,
         idempotency_key=_require_key(idempotency_key),
         request_fingerprint=service.fingerprint("transaction", body.model_dump(mode="json")),
         entries=[
@@ -141,8 +206,8 @@ async def create_transaction(
 
 
 @router.get("/transactions/{transaction_id}", response_model=Transaction, tags=["transactions"])
-async def get_transaction(transaction_id: UUID, conn: Conn) -> dict:
-    return await service.get_transaction(conn, transaction_id)
+async def get_transaction(transaction_id: UUID, conn: Conn, tenant: Tenant) -> dict:
+    return await service.get_transaction(conn, tenant, transaction_id)
 
 
 @router.post(
@@ -155,12 +220,14 @@ async def reverse_transaction(
     transaction_id: UUID,
     response: Response,
     conn: Conn,
+    tenant: Tenant,
     idempotency_key: IdempotencyKey = None,
     body: ReversalCreate | None = None,
 ) -> dict:
     body = body or ReversalCreate()
     txn, replayed = await service.reverse_transaction(
         conn,
+        tenant,
         transaction_id=transaction_id,
         idempotency_key=_require_key(idempotency_key),
         request_fingerprint=service.fingerprint(
@@ -172,19 +239,39 @@ async def reverse_transaction(
     return txn
 
 
-# --- operations --------------------------------------------------------------------------
-@router.get("/reconciliation", response_model=ReconciliationReport, tags=["operations"])
+# --- admin (operator) API -----------------------------------------------------------------
+@admin.post("/tenants", status_code=201, response_model=TenantCreated)
+async def create_tenant(body: TenantCreate, conn: Conn) -> dict:
+    """Create a tenant and its first API key. The key is shown only in this response."""
+    return await tenants.create_tenant(conn, name=body.name)
+
+
+@admin.post("/tenants/{tenant_id}/api-keys", status_code=201, response_model=ApiKeyCreated)
+async def create_api_key(tenant_id: UUID, body: ApiKeyCreate, conn: Conn) -> dict:
+    """Issue an additional key, e.g. to rotate: create the new one, deploy, revoke the old."""
+    return await tenants.create_api_key(conn, tenant_id, name=body.name)
+
+
+@admin.delete("/api-keys/{key_id}", status_code=204)
+async def revoke_api_key(key_id: UUID, conn: Conn) -> Response:
+    await tenants.revoke_api_key(conn, key_id)
+    return Response(status_code=204)
+
+
+@admin.get("/reconciliation", response_model=ReconciliationReport)
 async def reconciliation(conn: Conn) -> dict:
+    """Cross-tenant check that cached balances match the entry log."""
     return await service.reconcile(conn)
 
 
-@router.get("/healthz", tags=["operations"])
+# --- unauthenticated operational endpoints (keep /metrics off the public internet) --------
+@public.get("/healthz", tags=["operations"])
 async def healthz(conn: Conn) -> dict:
     await conn.execute("SELECT 1")
     return {"status": "ok"}
 
 
-@router.get("/metrics", include_in_schema=False)
+@public.get("/metrics", include_in_schema=False)
 async def prometheus_metrics() -> Response:
     if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
         # Several uvicorn workers: aggregate every worker's samples, not just this one's.
@@ -197,7 +284,21 @@ async def prometheus_metrics() -> Response:
 # --- wiring ------------------------------------------------------------------------------
 async def _ledger_error(_: Request, exc: LedgerError) -> JSONResponse:
     metrics.REJECTIONS.labels(exc.code).inc()
-    return JSONResponse(exc.to_problem(), status_code=exc.status, media_type=PROBLEM_JSON)
+    return JSONResponse(
+        exc.to_problem(), status_code=exc.status, headers=exc.headers, media_type=PROBLEM_JSON
+    )
+
+
+async def _db_timeout(request: Request, exc: Exception) -> JSONResponse:
+    """Timeouts abort the whole database transaction, so the request had no effect."""
+    retry = "nothing was written; retry with the same Idempotency-Key"
+    if isinstance(exc, pg_errors.LockNotAvailable):
+        error: LedgerError = LockTimeout(f"an account involved is busy; {retry}")
+    elif isinstance(exc, pg_errors.QueryCanceled):
+        error = StatementTimeout(f"the database took too long; {retry}")
+    else:
+        error = PoolTimeout(f"the service is saturated; {retry}")
+    return await _ledger_error(request, error)
 
 
 async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -225,12 +326,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings.database_url,
             min_size=settings.pool_min_size,
             max_size=settings.pool_max_size,
-            kwargs={"autocommit": True, "row_factory": dict_row},
+            kwargs={
+                "autocommit": True,
+                "row_factory": dict_row,
+                # lock / statement / idle-in-transaction timeouts, set at connect time.
+                "options": settings.connection_options,
+            },
+            timeout=settings.pool_timeout_s,
             open=False,
             name="zerosum",
         )
         await pool.open(wait=True, timeout=15)
         app.state.pool = pool
+        app.state.settings = settings
+        app.state.authenticator = tenants.ApiKeyAuthenticator(settings.api_key_cache_ttl_s)
         try:
             yield
         finally:
@@ -245,5 +354,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(metrics.MetricsMiddleware)
     app.add_exception_handler(LedgerError, _ledger_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
+    for exc_type in (pg_errors.LockNotAvailable, pg_errors.QueryCanceled, PgPoolTimeout):
+        app.add_exception_handler(exc_type, _db_timeout)
     app.include_router(router)
+    app.include_router(admin)
+    app.include_router(public)
     return app

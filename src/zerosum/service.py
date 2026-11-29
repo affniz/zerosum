@@ -2,6 +2,10 @@
 
 Every function takes an open connection (autocommit mode, dict rows) and owns its own
 database transaction boundaries. The HTTP layer only translates requests and errors.
+
+Every tenant-facing function takes the caller's tenant_id and scopes its queries by it.
+Another tenant's resources are reported as "not found", so their existence never leaks.
+The schema's composite foreign keys back this up (migrations/0002_tenants.sql).
 """
 
 import hashlib
@@ -59,6 +63,7 @@ def fingerprint(operation: str, payload: Any) -> str:
 # ---------------------------------------------------------------------------------------
 async def create_account(
     conn: AsyncConnection,
+    tenant_id: UUID,
     *,
     name: str,
     currency: str,
@@ -67,18 +72,19 @@ async def create_account(
 ) -> dict:
     cur = await conn.execute(
         f"""
-        INSERT INTO accounts (name, currency, normal_balance, allow_overdraft)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO accounts (tenant_id, name, currency, normal_balance, allow_overdraft)
+        VALUES (%s, %s, %s, %s, %s)
         RETURNING {_ACCOUNT_COLUMNS}
         """,
-        (name, currency, normal_balance, allow_overdraft),
+        (tenant_id, name, currency, normal_balance, allow_overdraft),
     )
     return await cur.fetchone()
 
 
-async def get_account(conn: AsyncConnection, account_id: UUID) -> dict:
+async def get_account(conn: AsyncConnection, tenant_id: UUID, account_id: UUID) -> dict:
     cur = await conn.execute(
-        f"SELECT {_ACCOUNT_COLUMNS} FROM accounts WHERE id = %s", (account_id,)
+        f"SELECT {_ACCOUNT_COLUMNS} FROM accounts WHERE id = %s AND tenant_id = %s",
+        (account_id, tenant_id),
     )
     account = await cur.fetchone()
     if account is None:
@@ -86,9 +92,11 @@ async def get_account(conn: AsyncConnection, account_id: UUID) -> dict:
     return account
 
 
-async def balance_as_of(conn: AsyncConnection, account_id: UUID, as_of: datetime) -> dict:
+async def balance_as_of(
+    conn: AsyncConnection, tenant_id: UUID, account_id: UUID, as_of: datetime
+) -> dict:
     """Balance at a point in time, recomputed from the immutable entry log."""
-    account = await get_account(conn, account_id)
+    account = await get_account(conn, tenant_id, account_id)
     cur = await conn.execute(
         """
         SELECT coalesce(sum(CASE WHEN direction = %s THEN amount ELSE -amount END), 0)::bigint
@@ -108,10 +116,10 @@ async def balance_as_of(conn: AsyncConnection, account_id: UUID, as_of: datetime
 
 
 async def list_entries(
-    conn: AsyncConnection, account_id: UUID, *, limit: int, before: int | None
+    conn: AsyncConnection, tenant_id: UUID, account_id: UUID, *, limit: int, before: int | None
 ) -> dict:
     """An account's entries, newest first, with keyset (not OFFSET) pagination."""
-    await get_account(conn, account_id)
+    await get_account(conn, tenant_id, account_id)  # 404 unless it's the caller's account
     query = """
         SELECT e.id, e.transaction_id, e.direction, e.amount, e.currency, e.created_at,
                t.description
@@ -138,13 +146,13 @@ async def list_entries(
 # ---------------------------------------------------------------------------------------
 # Transactions
 # ---------------------------------------------------------------------------------------
-async def get_transaction(conn: AsyncConnection, transaction_id: UUID) -> dict:
+async def get_transaction(conn: AsyncConnection, tenant_id: UUID, transaction_id: UUID) -> dict:
     cur = await conn.execute(
         """
         SELECT id, description, metadata, reverses_transaction_id, created_at
-          FROM transactions WHERE id = %s
+          FROM transactions WHERE id = %s AND tenant_id = %s
         """,
-        (transaction_id,),
+        (transaction_id, tenant_id),
     )
     txn = await cur.fetchone()
     if txn is None:
@@ -161,6 +169,7 @@ async def get_transaction(conn: AsyncConnection, transaction_id: UUID) -> dict:
 
 async def post_transaction(
     conn: AsyncConnection,
+    tenant_id: UUID,
     *,
     idempotency_key: str,
     request_fingerprint: str,
@@ -171,7 +180,8 @@ async def post_transaction(
 ) -> tuple[dict, bool]:
     """Atomically post a balanced set of entries. Returns (transaction, replayed).
 
-    Idempotency: the header row is inserted first with ON CONFLICT DO NOTHING on the key.
+    Idempotency: the header row is inserted first with ON CONFLICT DO NOTHING on
+    (tenant_id, key), so keys are scoped per tenant.
     If another request with the same key is in flight, Postgres makes this INSERT wait on
     the unique index until that request commits (-> we replay its result) or rolls back
     (-> we proceed and do the work ourselves). Exactly one request ever does the work.
@@ -183,13 +193,14 @@ async def post_transaction(
             cur = await conn.execute(
                 """
                 INSERT INTO transactions
-                    (idempotency_key, request_fingerprint, description, metadata,
+                    (tenant_id, idempotency_key, request_fingerprint, description, metadata,
                      reverses_transaction_id)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (idempotency_key) DO NOTHING
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
                 RETURNING id, description, metadata, reverses_transaction_id, created_at
                 """,
                 (
+                    tenant_id,
                     idempotency_key,
                     request_fingerprint,
                     description,
@@ -199,11 +210,11 @@ async def post_transaction(
             )
             header = await cur.fetchone()
             if header is None:
-                txn = await _replay(conn, idempotency_key, request_fingerprint)
+                txn = await _replay(conn, tenant_id, idempotency_key, request_fingerprint)
                 metrics.IDEMPOTENT_REPLAYS.inc()
                 return txn, True
 
-            await _check_accounts(conn, entries)
+            await _check_accounts(conn, tenant_id, entries)
             # Take the account row locks *before* inserting entries. The entries' foreign key
             # makes Postgres take a KEY SHARE lock on each referenced account row; if this
             # transaction already holds the row's update lock that's free, but if not it has
@@ -215,13 +226,15 @@ async def post_transaction(
             # without re-reading what we just wrote.
             cur = await conn.execute(
                 """
-                INSERT INTO entries (transaction_id, account_id, currency, direction, amount)
-                SELECT %s, e.account_id, e.currency, e.direction, e.amount
+                INSERT INTO entries
+                    (tenant_id, transaction_id, account_id, currency, direction, amount)
+                SELECT %s, %s, e.account_id, e.currency, e.direction, e.amount
                   FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::bigint[])
                        AS e(account_id, currency, direction, amount)
                 RETURNING id, account_id, direction, amount, currency
                 """,
                 (
+                    tenant_id,
                     header["id"],
                     [e.account_id for e in entries],
                     [e.currency for e in entries],
@@ -250,6 +263,7 @@ async def post_transaction(
 
 async def reverse_transaction(
     conn: AsyncConnection,
+    tenant_id: UUID,
     *,
     transaction_id: UUID,
     idempotency_key: str,
@@ -257,7 +271,7 @@ async def reverse_transaction(
     description: str | None = None,
 ) -> tuple[dict, bool]:
     """Undo a transaction by posting its mirror image. History is never edited."""
-    original = await get_transaction(conn, transaction_id)
+    original = await get_transaction(conn, tenant_id, transaction_id)
     mirrored = [
         EntryInput(
             account_id=e["account_id"],
@@ -269,6 +283,7 @@ async def reverse_transaction(
     ]
     return await post_transaction(
         conn,
+        tenant_id,
         idempotency_key=idempotency_key,
         request_fingerprint=request_fingerprint,
         entries=mirrored,
@@ -290,21 +305,34 @@ def _assert_balanced(entries: list[EntryInput]) -> None:
         raise UnbalancedTransaction(f"debits must equal credits per currency ({detail})")
 
 
-async def _replay(conn: AsyncConnection, idempotency_key: str, request_fingerprint: str) -> dict:
+async def _replay(
+    conn: AsyncConnection, tenant_id: UUID, idempotency_key: str, request_fingerprint: str
+) -> dict:
     cur = await conn.execute(
-        "SELECT id, request_fingerprint FROM transactions WHERE idempotency_key = %s",
-        (idempotency_key,),
+        """
+        SELECT id, request_fingerprint FROM transactions
+         WHERE tenant_id = %s AND idempotency_key = %s
+        """,
+        (tenant_id, idempotency_key),
     )
     existing = await cur.fetchone()
     if existing["request_fingerprint"] != request_fingerprint:
         raise IdempotencyKeyReused("this Idempotency-Key was already used for a different request")
-    return await get_transaction(conn, existing["id"])
+    return await get_transaction(conn, tenant_id, existing["id"])
 
 
-async def _check_accounts(conn: AsyncConnection, entries: list[EntryInput]) -> None:
-    """Friendly 404/422s up front (the composite foreign key would reject these anyway)."""
+async def _check_accounts(
+    conn: AsyncConnection, tenant_id: UUID, entries: list[EntryInput]
+) -> None:
+    """Friendly 404/422s up front (the composite foreign keys would reject these anyway).
+
+    Another tenant's account is indistinguishable from a missing one.
+    """
     account_ids = list({e.account_id for e in entries})
-    cur = await conn.execute("SELECT id, currency FROM accounts WHERE id = ANY(%s)", (account_ids,))
+    cur = await conn.execute(
+        "SELECT id, currency FROM accounts WHERE id = ANY(%s) AND tenant_id = %s",
+        (account_ids, tenant_id),
+    )
     currency_of = {row["id"]: row["currency"] for row in await cur.fetchall()}
     for e in entries:
         if e.account_id not in currency_of:
@@ -354,11 +382,13 @@ async def _update_account_totals(conn: AsyncConnection, entries: list[EntryInput
 async def reconcile(conn: AsyncConnection) -> dict:
     """Prove the cached account totals match the entry log and every transaction balances.
 
-    Runs in one REPEATABLE READ snapshot so concurrent writes can't cause false alarms
-    between the individual checks.
+    Admin-only and cross-tenant. Runs in one REPEATABLE READ snapshot so concurrent writes
+    can't cause false alarms between the individual checks. It scans every entry, so it
+    lifts the per-connection statement timeout for its own transaction only.
     """
     async with conn.transaction():
         await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        await conn.execute("SET LOCAL statement_timeout = '10min'")
         cur = await conn.execute(
             """
             WITH totals AS (

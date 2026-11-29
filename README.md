@@ -25,6 +25,11 @@ POST /transfers   Idempotency-Key: 6f1c...
 - **A schema that defends itself.** Balance, overdraft, currency and immutability rules are
   enforced by Postgres constraints and triggers, not just application code. The tests
   attack the schema with raw SQL to show it.
+- **Tenant isolation the database enforces.** Every request authenticates with a hashed
+  API key and only sees its own tenant's data. Composite foreign keys make cross-tenant
+  entries impossible even from raw SQL.
+- **Bounded waiting.** Lock, statement, idle-transaction and connection-pool timeouts fail
+  fast with a retry-safe `503` instead of letting a stuck account hang the service.
 - **Measured performance.** A load test that checks the ledger is still consistent
   afterwards, plus a profiled investigation of hot-row contention (see
   [Benchmarks](#benchmarks)).
@@ -39,32 +44,42 @@ The reasoning behind every decision is in **[docs/DESIGN.md](docs/DESIGN.md)**.
 make up          # builds the API, starts Postgres 18 + 4 API workers on :8000
 ```
 
-Open http://localhost:8000/docs for interactive API docs, or:
+Open http://localhost:8000/docs for interactive API docs (use **Authorize** to paste a
+key), or:
 
 ```bash
+# Create a tenant as the operator. The response contains its API key, shown only once.
+# (dev-admin-token is the local docker-compose default; set ADMIN_TOKEN anywhere else.)
+KEY=$(curl -s localhost:8000/admin/tenants -H 'authorization: Bearer dev-admin-token' \
+  -H 'content-type: application/json' -d '{"name":"acme"}' | jq -r .api_key.key)
+
 # Accounts: the platform's bank account (an asset) and two customer wallets (liabilities)
-cash=$(curl -s localhost:8000/accounts -H 'content-type: application/json' \
+cash=$(curl -s localhost:8000/accounts -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
   -d '{"name":"cash","currency":"USD","normal_balance":"debit"}' | jq -r .id)
-alice=$(curl -s localhost:8000/accounts -H 'content-type: application/json' \
+alice=$(curl -s localhost:8000/accounts -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
   -d '{"name":"alice","currency":"USD","normal_balance":"credit"}' | jq -r .id)
-bob=$(curl -s localhost:8000/accounts -H 'content-type: application/json' \
+bob=$(curl -s localhost:8000/accounts -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
   -d '{"name":"bob","currency":"USD","normal_balance":"credit"}' | jq -r .id)
 
 # Alice deposits $100.00 (amounts are integer cents)
-curl -s localhost:8000/transfers -H 'content-type: application/json' -H 'Idempotency-Key: dep-1' \
+curl -s localhost:8000/transfers -H "authorization: Bearer $KEY" -H 'content-type: application/json' -H 'Idempotency-Key: dep-1' \
   -d "{\"debit_account_id\":\"$cash\",\"credit_account_id\":\"$alice\",\"amount\":10000,\"currency\":\"USD\"}"
 
 # Alice pays Bob $25.00. Run it twice: the second response carries Idempotent-Replayed: true
-curl -si localhost:8000/transfers -H 'content-type: application/json' -H 'Idempotency-Key: pay-1' \
+curl -si localhost:8000/transfers -H "authorization: Bearer $KEY" -H 'content-type: application/json' -H 'Idempotency-Key: pay-1' \
   -d "{\"debit_account_id\":\"$alice\",\"credit_account_id\":\"$bob\",\"amount\":2500,\"currency\":\"USD\"}"
 
-curl -s localhost:8000/accounts/$alice | jq .balance     # 7500
-curl -s localhost:8000/reconciliation | jq .ok            # true
+curl -s localhost:8000/accounts/$alice -H "authorization: Bearer $KEY" | jq .balance     # 7500
+curl -s localhost:8000/admin/reconciliation -H 'authorization: Bearer dev-admin-token' | jq .ok   # true
 ```
 
 `make down` stops everything (data is kept in a Docker volume).
 
 ## API
+
+Ledger routes need `Authorization: Bearer <api key>` and only ever see the caller's
+tenant. Another tenant's resources return `404`, exactly like missing ones. Admin routes
+need the operator token (`ADMIN_TOKEN`).
 
 | Method & path | Purpose |
 |---|---|
@@ -76,12 +91,16 @@ curl -s localhost:8000/reconciliation | jq .ok            # true
 | `POST /transactions` | Any balanced set of entries, e.g. a payment split with a fee. **Requires `Idempotency-Key`** |
 | `GET /transactions/{id}` | A transaction and its entries |
 | `POST /transactions/{id}/reversal` | Undo by posting the mirror image (at most once). **Requires `Idempotency-Key`** |
-| `GET /reconciliation` | Proves cached balances match the entry log |
-| `GET /metrics` · `GET /healthz` | Prometheus metrics · liveness |
+| `POST /admin/tenants` | Create a tenant and its first API key *(admin)* |
+| `POST /admin/tenants/{id}/api-keys` | Issue another key, e.g. to rotate *(admin)* |
+| `DELETE /admin/api-keys/{id}` | Revoke a key *(admin)* |
+| `GET /admin/reconciliation` | Proves cached balances match the entry log, across all tenants *(admin)* |
+| `GET /metrics` · `GET /healthz` | Prometheus metrics · liveness *(no auth; keep `/metrics` internal)* |
 
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json`
 with a stable `code`, e.g. `insufficient_funds`, `idempotency_key_reused`,
-`already_reversed`, `currency_mismatch`.
+`already_reversed`, `currency_mismatch`, `unauthorized`, `lock_timeout`. Every `503`
+carries `Retry-After` and means nothing was written.
 
 ## How it stays correct
 
@@ -89,15 +108,18 @@ with a stable `code`, e.g. `insufficient_funds`, `idempotency_key_reused`,
 |---|---|
 | Two withdrawals race past a balance check | No check in application code. The `UPDATE` takes the row lock, re-reads the latest balance, and a `CHECK (balance >= 0)` constraint rejects the overdraft atomically |
 | Opposing transfers deadlock | Account rows are always locked in sorted-id order |
-| A retry or double-click moves money twice | `INSERT … ON CONFLICT (idempotency_key) DO NOTHING`. Concurrent duplicates wait on the unique index, then replay |
+| A retry or double-click moves money twice | `INSERT … ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`. Concurrent duplicates wait on the unique index, then replay |
+| One tenant touches another's money | Every query is scoped by tenant, and composite FKs `(account_id, tenant_id, currency)` / `(transaction_id, tenant_id)` reject cross-tenant entries even from raw SQL |
+| A stuck lock or slow query hangs requests | `lock_timeout` 2 s, `statement_timeout` 5 s, idle-in-transaction 10 s and pool-wait 5 s, each mapped to `503` + `Retry-After`. The transaction rolled back, so retrying with the same key is safe |
+| A leaked API key works forever | Keys are stored only as SHA-256 hashes and can be revoked; rotation means issuing a second key first |
 | A bug writes unbalanced entries | Deferred constraint triggers check debits = credits per currency at `COMMIT` |
 | Someone "fixes" history in psql | `UPDATE` / `DELETE` / `TRUNCATE` on entries and transactions raise. Corrections are reversals |
-| Money crosses currencies | Composite FK `(account_id, currency) → accounts(id, currency)` |
-| Cached balances drift from the log | `/reconciliation` recomputes everything in one consistent snapshot |
+| Money crosses currencies | The same composite FK includes `currency` |
+| Cached balances drift from the log | `/admin/reconciliation` recomputes everything in one consistent snapshot |
 
 ## Do the tests actually catch bugs?
 
-45 tests, all running against real Postgres (a throwaway database per test run). To make
+65 tests, all running against real Postgres (a throwaway database per test run). To make
 sure they test what they claim, I broke the implementation on purpose and confirmed the
 right tests fail:
 
@@ -106,9 +128,11 @@ right tests fail:
 | Remove the sorted lock order | `test_opposing_transfers_do_not_deadlock` fails with `DeadlockDetected` |
 | Replace `ON CONFLICT` with a plain insert | 4 of 5 idempotency tests fail |
 | Swap the DB constraint for a read-then-check in Python | **25 of 50** $10 withdrawals succeed against a $100 balance. The random-traffic test ends with a wallet at **−1,178** |
+| Drop the tenant filter when reading accounts | `test_tenants_cannot_see_or_spend_each_others_money` fails: another tenant's balance is readable |
+| Drop the tenant filter when validating a transfer | The cross-tenant transfer is still blocked, by the database: `entries_account_tenant_currency_fkey` rejects it, and no money moves |
 
 ```bash
-make test        # starts Postgres if needed, then runs pytest (~7 s)
+make test        # starts Postgres if needed, then runs pytest (~10 s)
 ```
 
 ## Benchmarks
@@ -142,6 +166,11 @@ What the numbers show:
   create **12,756 MultiXacts** in 12 seconds. Taking them first creates **0**. Found with
   `scripts/hot_row_probe.sh`; the full write-up is in
   [DESIGN.md §5](docs/DESIGN.md#5-lock-ordering-and-multixacts-a-failed-optimization).
+- **Adding tenancy brought the same trap back.** A plain foreign key from `transactions` to
+  `tenants` made every concurrent transfer share-lock its tenant's single row: **7,824
+  MultiXacts in 10 s** and about 20% lower throughput. That key is implied by the composite
+  keys anyway, so I dropped it, and throughput returned to 936 req/s at 32 clients
+  ([DESIGN.md §9](docs/DESIGN.md#9-tenancy-and-authentication)).
 - **Profiling first changed the conclusion twice.** The first run (~300 req/s) was
   bottlenecked by the single-process Python load *generator*, not the server. Server-side
   Prometheus latency was 5–10 ms while clients saw 130 ms. Making the load generator
@@ -154,12 +183,15 @@ What the numbers show:
 ```
 src/zerosum/
   migrations/0001_init.sql   schema, constraints, triggers: where the guarantees live
+  migrations/0002_tenants.sql  tenants, API keys, tenant-scoped composite foreign keys
   service.py                 posting, idempotency, locking, reconciliation
+  tenants.py                 tenant + API-key management, cached key authentication
   api.py                     FastAPI routes, problem+json errors, metrics endpoint
   schemas.py                 strict request/response models
   metrics.py                 pure-ASGI latency middleware + business counters
   migrate.py                 forward-only migrations behind an advisory lock
-tests/                       45 tests: API, idempotency, concurrency, raw-SQL attacks
+tests/                       65 tests: API, auth/isolation, idempotency, concurrency,
+                             timeouts, raw-SQL attacks
 scripts/loadtest.py          multi-process load generator + post-run consistency check
 scripts/hot_row_probe.sh     MultiXact / wait-event probe for the hot-account case
 docs/DESIGN.md               decisions, trade-offs, and what I'd build next

@@ -76,6 +76,14 @@ class ReversalCreate(_Input):
     description: Description | None = None
 
 
+class TenantCreate(_Input):
+    name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+
+class ApiKeyCreate(_Input):
+    name: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+
+
 # --- responses ---------------------------------------------------------------------------
 class Account(BaseModel):
     id: UUID
@@ -150,3 +158,23 @@ class ReconciliationReport(BaseModel):
     entries_checked: int
     account_mismatches: list[AccountMismatch]
     unbalanced_transactions: list[UnbalancedGroup]
+
+
+class Tenant(BaseModel):
+    id: UUID
+    name: str
+    created_at: datetime
+
+
+class ApiKeyCreated(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    name: str | None
+    prefix: str
+    created_at: datetime
+    key: str = Field(description="The full API key. Shown only once; store it now.")
+
+
+class TenantCreated(BaseModel):
+    tenant: Tenant
+    api_key: ApiKeyCreated

@@ -9,11 +9,40 @@ class Settings:
     database_url: str = DEFAULT_DATABASE_URL
     pool_min_size: int = 4
     pool_max_size: int = 20
+    # How long a request may wait for a free pooled connection before getting a 503.
+    pool_timeout_s: float = 5.0
+
+    # Applied to every pooled connection. lock_timeout bounds how long a transfer queues
+    # behind a hot account's row lock; statement_timeout bounds any single query;
+    # idle_in_transaction kills sessions that leaked an open transaction (and its locks).
+    lock_timeout_ms: int = 2_000
+    statement_timeout_ms: int = 5_000
+    idle_in_transaction_timeout_ms: int = 10_000
+
+    # Bearer token for /admin/*. If unset, the admin API is disabled entirely.
+    admin_token: str | None = None
+    # Seconds an API-key lookup is cached per worker (= worst-case revocation delay).
+    api_key_cache_ttl_s: float = 30.0
+
+    @property
+    def connection_options(self) -> str:
+        return (
+            f"-c lock_timeout={self.lock_timeout_ms}"
+            f" -c statement_timeout={self.statement_timeout_ms}"
+            f" -c idle_in_transaction_session_timeout={self.idle_in_transaction_timeout_ms}"
+        )
 
     @classmethod
     def from_env(cls) -> "Settings":
+        env = os.environ.get
         return cls(
-            database_url=os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL),
-            pool_min_size=int(os.environ.get("DB_POOL_MIN", "4")),
-            pool_max_size=int(os.environ.get("DB_POOL_MAX", "20")),
+            database_url=env("DATABASE_URL", DEFAULT_DATABASE_URL),
+            pool_min_size=int(env("DB_POOL_MIN", "4")),
+            pool_max_size=int(env("DB_POOL_MAX", "20")),
+            pool_timeout_s=float(env("DB_POOL_TIMEOUT_S", "5")),
+            lock_timeout_ms=int(env("DB_LOCK_TIMEOUT_MS", "2000")),
+            statement_timeout_ms=int(env("DB_STATEMENT_TIMEOUT_MS", "5000")),
+            idle_in_transaction_timeout_ms=int(env("DB_IDLE_IN_TX_TIMEOUT_MS", "10000")),
+            admin_token=env("ADMIN_TOKEN") or None,
+            api_key_cache_ttl_s=float(env("API_KEY_CACHE_TTL_S", "30")),
         )
