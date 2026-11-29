@@ -1,5 +1,7 @@
 # zerosum
 
+[![CI](https://github.com/affniz/zerosum/actions/workflows/ci.yml/badge.svg)](https://github.com/affniz/zerosum/actions/workflows/ci.yml)
+
 A double-entry ledger API that **never loses, duplicates, or invents money**, whatever the
 concurrency, retries, or bugs in the calling code.
 
