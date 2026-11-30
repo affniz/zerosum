@@ -14,7 +14,7 @@ contention, and every claim is backed by a test or a measurement.**
 - History is immutable and auditable; any past balance can be reconstructed.
 - Reads of current balances are O(1).
 
-**Non-goals (for now)**: FX and event streaming to downstream systems. §12 covers how
+**Non-goals (for now)**: FX and event streaming to downstream systems. §13 covers how
 they'd fit in. (Authentication and multi-tenancy were added later, see §9, and pending
 transfers after that, see §11.)
 
@@ -387,7 +387,40 @@ can't form a cycle with the old ones.
 
 ---
 
-## 12. What I'd build next
+## 12. The demo console
+
+The console at `/` is for people who want to see the guarantees rather than read about
+them. It's built to add no new trust or new ways to move money:
+
+- **A thin client over the public API.** Every action is an ordinary API call with the
+  sandbox's own key. The Wire panel shows each request and response and can copy it as
+  `curl`, so the page also works as API documentation. It's one HTML file, one stylesheet
+  and one script, served by the API itself. There's no build step and no CDN. The DOM is
+  built with `createElement`/`textContent`, never `innerHTML`, so an account name can't
+  inject markup.
+- **Opt-in.** The console, `POST /sandbox` and `POST /demo/race` are only registered when
+  `DEMO_ENABLED` is set. Otherwise they return 404 like any unknown route.
+- **Sandbox signup is rate limited in the database.** An in-memory limiter would apply
+  per worker, so 4 workers would allow 4× the limit, and more with more instances. Each
+  signup is logged in `sandbox_signups`, and the check-then-insert runs under a
+  transaction-scoped advisory lock. Without it, ten concurrent signups could all count
+  "2 so far" and all pass. A test fires ten at once with a limit of three and gets exactly
+  three. Client addresses are stored only as hashes. Behind a proxy, uvicorn needs
+  `FORWARDED_ALLOW_IPS` so the address comes from `X-Forwarded-For`.
+- **The race runs on the server.** Browsers open about six HTTP/1.1 connections per
+  origin, so firing 50 `fetch`es would mostly test the browser's queue. `POST /demo/race`
+  runs the attempts through the same `service.post_transaction` as `/transfers`, each on
+  its own pooled connection with its own Idempotency-Key. The first wave checks out its
+  connections and waits at a gate, so those attempts reach Postgres together. Concurrency
+  is capped at half the worker's pool, so one race can't starve other requests. The
+  response includes each attempt's timing, and an audit that re-adds the two accounts'
+  entries in a `REPEATABLE READ` snapshot and compares them with the cached totals.
+- **Sandboxes are never deleted.** The ledger is append-only by design, so a public demo
+  should run on a database you're happy to throw away.
+
+---
+
+## 13. What I'd build next
 
 - **Outbox for events:** write `ledger_events` in the same transaction and stream them out
   with a relay or logical replication (CDC). This gives at-least-once delivery without

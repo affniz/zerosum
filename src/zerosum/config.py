@@ -26,6 +26,13 @@ class Settings:
     # How often each API worker sweeps expired holds (0 disables the sweeper).
     hold_sweep_interval_s: float = 5.0
 
+    # The demo console at /, self-serve sandbox tenants (POST /sandbox) and the race
+    # endpoint. Off by default: they're for a public demo deployment, not production.
+    demo_enabled: bool = False
+    # Sandbox signups allowed per hour, per client address and in total.
+    sandbox_signups_per_client_per_hour: int = 10
+    sandbox_signups_per_hour: int = 500
+
     @property
     def connection_options(self) -> str:
         return (
@@ -48,4 +55,7 @@ class Settings:
             admin_token=env("ADMIN_TOKEN") or None,
             api_key_cache_ttl_s=float(env("API_KEY_CACHE_TTL_S", "30")),
             hold_sweep_interval_s=float(env("HOLD_SWEEP_INTERVAL_S", "5")),
+            demo_enabled=env("DEMO_ENABLED", "").lower() in {"1", "true", "yes"},
+            sandbox_signups_per_client_per_hour=int(env("SANDBOX_SIGNUPS_PER_CLIENT", "10")),
+            sandbox_signups_per_hour=int(env("SANDBOX_SIGNUPS_PER_HOUR", "500")),
         )

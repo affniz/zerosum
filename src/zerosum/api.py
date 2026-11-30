@@ -8,13 +8,14 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 from psycopg import AsyncConnection
@@ -22,8 +23,9 @@ from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from psycopg_pool import PoolTimeout as PgPoolTimeout
+from starlette.staticfiles import StaticFiles
 
-from . import __version__, holds, metrics, service, tenants
+from . import __version__, demo, holds, metrics, service, tenants
 from .config import Settings
 from .errors import (
     Forbidden,
@@ -37,6 +39,7 @@ from .errors import (
 from .schemas import (
     Account,
     AccountCreate,
+    AccountPage,
     ApiKeyCreate,
     ApiKeyCreated,
     Balance,
@@ -44,6 +47,8 @@ from .schemas import (
     Hold,
     HoldCreate,
     HoldPost,
+    RaceCreate,
+    RaceResult,
     ReconciliationReport,
     ReversalCreate,
     TenantCreate,
@@ -132,6 +137,17 @@ def _mark_replay(response: Response, replayed: bool) -> None:
 @router.post("/accounts", status_code=201, response_model=Account, tags=["accounts"])
 async def create_account(body: AccountCreate, conn: Conn, tenant: Tenant) -> dict:
     return await service.create_account(conn, tenant, **body.model_dump())
+
+
+@router.get("/accounts", response_model=AccountPage, tags=["accounts"])
+async def list_accounts(
+    conn: Conn,
+    tenant: Tenant,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: Annotated[UUID | None, Query(description="next_cursor from the last page")] = None,
+) -> dict:
+    """Your accounts, oldest first."""
+    return await service.list_accounts(conn, tenant, limit=limit, after=cursor)
 
 
 @router.get("/accounts/{account_id}", response_model=Account, tags=["accounts"])
@@ -333,6 +349,54 @@ async def reconciliation(conn: Conn) -> dict:
     return await service.reconcile(conn)
 
 
+# --- demo console (only mounted when DEMO_ENABLED is set) -------------------------------
+CONSOLE_DIR = Path(__file__).parent / "console"
+demo_public = APIRouter(tags=["demo"])
+demo_tenant = APIRouter(tags=["demo"], dependencies=[Depends(require_tenant)])
+
+
+@demo_public.get("/", include_in_schema=False)
+async def console() -> FileResponse:
+    return FileResponse(CONSOLE_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@demo_public.post("/sandbox", status_code=201, response_model=TenantCreated)
+async def create_sandbox(request: Request, conn: Conn) -> dict:
+    """Get a private sandbox tenant and API key, no sign-up needed. Rate limited per address.
+
+    Behind a reverse proxy, run uvicorn with FORWARDED_ALLOW_IPS set to the proxy's address
+    so the client address comes from X-Forwarded-For rather than being the proxy's.
+    """
+    settings: Settings = request.app.state.settings
+    return await demo.create_sandbox_tenant(
+        conn,
+        client=request.client.host if request.client else "unknown",
+        per_client=settings.sandbox_signups_per_client_per_hour,
+        total=settings.sandbox_signups_per_hour,
+    )
+
+
+@demo_tenant.post("/demo/race", response_model=RaceResult)
+async def race(body: RaceCreate, request: Request, conn: Conn, tenant: Tenant) -> dict:
+    """Fire many identical transfers at once and see which ones the ledger lets through.
+
+    With a balance of 100 and attempts of 10, exactly 10 succeed however they interleave.
+    Each attempt is an ordinary transfer with its own Idempotency-Key and transaction.
+    """
+    settings: Settings = request.app.state.settings
+    return await demo.run_race(
+        request.app.state.pool,
+        conn,
+        tenant,
+        debit_account_id=body.debit_account_id,
+        credit_account_id=body.credit_account_id,
+        amount=body.amount,
+        attempts=body.attempts,
+        # Leave half the worker's pool for everyone else's requests.
+        concurrency=max(2, settings.pool_max_size // 2),
+    )
+
+
 # --- unauthenticated operational endpoints (keep /metrics off the public internet) --------
 @public.get("/healthz", tags=["operations"])
 async def healthz(conn: Conn) -> dict:
@@ -451,4 +515,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(router)
     app.include_router(admin)
     app.include_router(public)
+    if settings.demo_enabled:
+        app.include_router(demo_public)
+        app.include_router(demo_tenant)
+        app.mount("/console", StaticFiles(directory=CONSOLE_DIR), name="console")
     return app

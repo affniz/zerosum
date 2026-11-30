@@ -34,6 +34,9 @@ POST /transfers   Idempotency-Key: 6f1c...
   coordinated only by `FOR UPDATE SKIP LOCKED`.
 - **Bounded waiting.** Lock, statement, idle-transaction and connection-pool timeouts fail
   fast with a retry-safe `503` instead of letting a stuck account hang the service.
+- **A live console to try it.** `make up` and open http://localhost:8000/ for a one-click
+  sandbox. Move money, place holds, retry with the same Idempotency-Key, and race 50
+  withdrawals against one balance, while a panel shows every HTTP request the page makes.
 - **Measured performance.** A load test that checks the ledger is still consistent
   afterwards, plus a profiled investigation of hot-row contention (see
   [Benchmarks](#benchmarks)).
@@ -48,8 +51,12 @@ The reasoning behind every decision is in **[docs/DESIGN.md](docs/DESIGN.md)**.
 make up          # builds the API, starts Postgres 18 + 4 API workers on :8000
 ```
 
-Open http://localhost:8000/docs for interactive API docs (use **Authorize** to paste a
-key), or:
+Open **http://localhost:8000/** for the demo console. It creates a private sandbox tenant
+and seeds it, then lets you try transfers, holds, retries and the concurrency race. It's a
+plain HTML/JS page that only uses the public API.
+
+The interactive API docs are at http://localhost:8000/docs (use **Authorize** to paste a
+key). Or use curl:
 
 ```bash
 # Create a tenant as the operator. The response contains its API key, shown only once.
@@ -102,6 +109,7 @@ need the operator token (`ADMIN_TOKEN`).
 | Method & path | Purpose |
 |---|---|
 | `POST /accounts` | Create an account (`currency`, `normal_balance`, `allow_overdraft`) |
+| `GET /accounts?limit=&cursor=` | Your accounts, oldest first, keyset-paginated |
 | `GET /accounts/{id}` | Account with current balance and posted totals |
 | `GET /accounts/{id}/balance?as_of=` | Balance at any past moment, rebuilt from entries |
 | `GET /accounts/{id}/entries?limit=&cursor=` | History, newest first, keyset-paginated |
@@ -117,13 +125,18 @@ need the operator token (`ADMIN_TOKEN`).
 | `POST /admin/tenants/{id}/api-keys` | Issue another key, e.g. to rotate *(admin)* |
 | `DELETE /admin/api-keys/{id}` | Revoke a key *(admin)* |
 | `GET /admin/reconciliation` | Proves cached balances match the entry log, across all tenants *(admin)* |
+| `POST /sandbox` | Self-serve tenant + API key, rate limited per address *(demo only)* |
+| `POST /demo/race` | Fire up to 100 identical transfers at once and report each outcome *(demo only)* |
 | `GET /metrics` · `GET /healthz` | Prometheus metrics · liveness *(no auth; keep `/metrics` internal)* |
 
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json`
 with a stable `code`, e.g. `insufficient_funds`, `idempotency_key_reused`,
 `already_reversed`, `currency_mismatch`, `hold_not_pending`, `hold_expired`,
-`exceeds_hold`, `unauthorized`, `lock_timeout`. Every `503`
+`exceeds_hold`, `unauthorized`, `lock_timeout`, `rate_limited`. Every `503`
 carries `Retry-After` and means nothing was written.
+
+*Demo only* routes, and the console at `/`, exist only when `DEMO_ENABLED=true` (the
+docker-compose default). Leave it off in production.
 
 ## How it stays correct
 
@@ -214,15 +227,18 @@ src/zerosum/
   migrations/0001_init.sql   schema, constraints, triggers: where the guarantees live
   migrations/0002_tenants.sql  tenants, API keys, tenant-scoped composite foreign keys
   migrations/0003_holds.sql    pending totals, available balance, holds + state-machine trigger
+  migrations/0004_sandbox.sql  sandbox signup log (rate limiting), account listing index
   service.py                 posting, idempotency, locking, reconciliation
   tenants.py                 tenant + API-key management, cached key authentication
   holds.py                   pending transfers: create, post, void, SKIP LOCKED expiry
+  demo.py                    sandbox signup (rate limited) and the concurrency race
+  console/                   the demo console: one HTML page, CSS and vanilla JS, no build step
   api.py                     FastAPI routes, problem+json errors, metrics endpoint
   schemas.py                 strict request/response models
   metrics.py                 pure-ASGI latency middleware + business counters
   migrate.py                 forward-only migrations behind an advisory lock
-tests/                       92 tests: API, auth/isolation, holds, idempotency,
-                             concurrency, timeouts, raw-SQL attacks
+tests/                       102 tests: API, auth/isolation, holds, idempotency,
+                             concurrency, timeouts, raw-SQL attacks, demo endpoints
 scripts/loadtest.py          multi-process load generator + post-run consistency check
 scripts/hot_row_probe.sh     MultiXact / wait-event probe for the hot-account case
 docs/DESIGN.md               decisions, trade-offs, and what I'd build next

@@ -23,6 +23,8 @@ services:
       DATABASE_URL: postgresql://ledger:ledger@db:5432/ledger
       # Local-development value only. Set a long random secret anywhere else.
       ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
+      # The demo console at http://localhost:8000/ and self-serve sandbox tenants.
+      DEMO_ENABLED: ${DEMO_ENABLED:-true}
       # 4 workers x 10 connections = 40, well under Postgres' default max_connections=100.
       WEB_CONCURRENCY: "4"
       DB_POOL_MIN: "4"
