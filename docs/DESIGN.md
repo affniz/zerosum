@@ -14,7 +14,7 @@ contention, and every claim is backed by a test or a measurement.**
 - History is immutable and auditable; any past balance can be reconstructed.
 - Reads of current balances are O(1).
 
-**Non-goals (for now)**: FX and event streaming to downstream systems. §13 covers how
+**Non-goals (for now)**: FX and event streaming to downstream systems. §14 covers how
 they'd fit in. (Authentication and multi-tenancy were added later, see §9, and pending
 transfers after that, see §11.)
 
@@ -67,7 +67,7 @@ them. `tests/test_database_invariants.py` bypasses the app and attacks the schem
 | No overdraft on protected accounts | – (left to the DB on purpose, see §4) | `CHECK (allow_overdraft OR balance >= 0)` | `test_concurrent_withdrawals_cannot_overdraw` |
 | Entry currency = account currency | `_check_accounts` | composite FK `(account_id, tenant_id, currency) → accounts` | `test_entry_currency_must_match_account_currency` |
 | Entries, accounts and transactions share one tenant | tenant-scoped queries | composite FKs on `(…, tenant_id)` | `test_entries_cannot_touch_another_tenants_account`, `test_cannot_reverse_another_tenants_transaction` |
-| History is append-only | no update/delete code paths | `BEFORE UPDATE/DELETE/TRUNCATE` triggers raise | `test_history_is_append_only` |
+| History is append-only | no update/delete code paths | the API's role has no `UPDATE`/`DELETE`/`TRUNCATE` on history (§13); `BEFORE UPDATE/DELETE/TRUNCATE` triggers raise for everyone else | `test_the_api_role_cannot_tamper`, `test_history_is_append_only` |
 | Account identity fixed, totals monotonic | – | `accounts_guard_update` trigger | `test_account_identity_and_totals_cannot_be_rewound` |
 | A transaction is reversed at most once | – | `UNIQUE (reverses_transaction_id)` | `test_reversal_restores_balances_and_can_only_happen_once` |
 | One request per idempotency key does the work | `ON CONFLICT DO NOTHING` + fingerprint | `UNIQUE (tenant_id, idempotency_key)` | `test_concurrent_duplicates_execute_exactly_once` |
@@ -420,13 +420,66 @@ them. It's built to add no new trust or new ways to move money:
 
 ---
 
-## 13. What I'd build next
+## 13. Least-privilege database role
+
+Until this change the API connected as the schema owner, and under docker-compose that
+was a superuser. That quietly weakened every trigger in §3, because **triggers only bind
+roles that can't remove them**:
+
+- The table owner can run `ALTER TABLE entries DISABLE TRIGGER entries_append_only`.
+- A superuser can run `SET session_replication_role = replica`, which skips triggers
+  entirely.
+
+So a bug or an SQL injection in the API could have rewritten history.
+`test_the_owner_could_rewrite_history_which_is_why_the_api_is_not_the_owner` does exactly
+that as the owner, inside a transaction it rolls back.
+
+**Two roles, two jobs.** Migrations run as the owner (`MIGRATION_DATABASE_URL`). The API
+connects as a login that's a member of `zerosum_app` (`migrations/0005_app_role.sql`),
+which can do what the API does and nothing else:
+
+| Table | Granted | `UPDATE` allowed on |
+|---|---|---|
+| `transactions`, `entries` | `SELECT`, `INSERT` | nothing: history is write-once |
+| `accounts` | `SELECT`, `INSERT` | the four running totals only, so name, currency, normal balance, overdraft flag and tenant are fixed at creation |
+| `holds` | `SELECT`, `INSERT` | `status`, `posted_amount`, `posted_transaction_id`, `resolved_at` |
+| `api_keys` | `SELECT`, `INSERT` | `revoked_at` |
+| `tenants`, `sandbox_signups` | `SELECT`, `INSERT` | nothing |
+| `schema_migrations` | nothing | nothing |
+
+Column-level `UPDATE` is also what `SELECT … FOR UPDATE` needs, so the hold and sweeper
+paths work unchanged.
+
+**The triggers stay.** They still bind everyone who can't switch them off, including an
+operator with full table privileges in `psql`. The invariant tests that need statements
+the API isn't allowed to attempt now run as the owner, to keep proving that layer.
+
+**Provisioning without a password in git.** `zerosum_app` is a `NOLOGIN` group role
+created by the migration. `python -m zerosum.migrate` then creates or updates the API's
+login from `APP_DB_USER`/`APP_DB_PASSWORD` and grants it membership. Re-running it rotates
+the password. It refuses a login that could get around the grants: a superuser, one with
+`CREATEROLE`, `CREATEDB`, `BYPASSRLS` or replication rights, a member of any other role
+(e.g. `pg_write_all_data`), the owner itself, or a role that owns tables. On startup the
+API logs a warning if it finds itself connected as a superuser or as the owner.
+
+**Kept honest by a test.** There are deliberately no `ALTER DEFAULT PRIVILEGES`, so a new
+table starts with no access for the API. `test_privilege_matrix_is_exactly_what_the_api_needs`
+compares every table's grants, column by column, with an expected matrix. Adding a table or
+widening a grant fails CI until the matrix is updated on purpose. The whole test suite also
+connects as a least-privilege login, so it proves the grants are sufficient as well as
+minimal.
+
+**Cost:** a privilege check is a catalog lookup per statement, so the runtime cost is
+small. The load test passes against the least-privilege stack with clean reconciliation.
+I haven't done a controlled before/after throughput comparison.
+
+---
+
+## 14. What I'd build next
 
 - **Outbox for events:** write `ledger_events` in the same transaction and stream them out
   with a relay or logical replication (CDC). This gives at-least-once delivery without
   dual writes.
-- **Least-privilege roles:** the app role gets `INSERT, SELECT` on `entries` and
-  `transactions` and nothing else, so immutability doesn't depend only on triggers.
 - **Partitioning `entries`** by month once it reaches hundreds of millions of rows.
 - **PgBouncer** in transaction-pooling mode once (instances × pool size) approaches
   `max_connections`.

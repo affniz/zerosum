@@ -12,12 +12,17 @@ import httpx
 import psycopg
 import pytest
 from psycopg import sql
+from psycopg.rows import dict_row
 
 from zerosum.api import create_app
 from zerosum.config import DEFAULT_DATABASE_URL, Settings
 from zerosum.migrate import migrate
 
+# A role allowed to CREATE DATABASE. Each test database is migrated as this role (so it
+# owns the schema), while the app under test connects as a least-privilege login, exactly
+# as in production. The whole suite therefore also proves the grants are sufficient.
 ADMIN_URL = os.environ.get("TEST_DATABASE_URL", DEFAULT_DATABASE_URL)
+APP_LOGIN = ("zerosum_test_api", "zerosum-test-api")
 ADMIN_TOKEN = "test-admin-token"
 ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 BASE_URL = "http://zerosum.test"
@@ -43,9 +48,9 @@ def make_database() -> Iterator[Callable[[], str]]:
         with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
             conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         created.append(name)
-        url = psycopg.conninfo.make_conninfo(ADMIN_URL, dbname=name)
-        migrate(url)
-        return url
+        migrate(psycopg.conninfo.make_conninfo(ADMIN_URL, dbname=name), app_login=APP_LOGIN)
+        user, password = APP_LOGIN
+        return psycopg.conninfo.make_conninfo(ADMIN_URL, dbname=name, user=user, password=password)
 
     yield _make
 
@@ -57,6 +62,24 @@ def make_database() -> Iterator[Callable[[], str]]:
 @pytest.fixture(scope="session")
 def database_url(make_database: Callable[[], str]) -> str:
     return make_database()
+
+
+def as_owner(database_url: str) -> str:
+    """The same database, connected as the role that owns the schema."""
+    admin = psycopg.conninfo.conninfo_to_dict(ADMIN_URL)
+    return psycopg.conninfo.make_conninfo(
+        database_url, user=admin.get("user"), password=admin.get("password")
+    )
+
+
+@pytest.fixture
+async def owner_conn(database_url: str) -> AsyncIterator[psycopg.AsyncConnection]:
+    """A raw connection as the schema owner, for proving the schema holds even when
+    privileges don't apply."""
+    async with await psycopg.AsyncConnection.connect(
+        as_owner(database_url), autocommit=True, row_factory=dict_row
+    ) as conn:
+        yield conn
 
 
 @pytest.fixture

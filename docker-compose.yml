@@ -20,7 +20,12 @@ services:
   api:
     build: .
     environment:
-      DATABASE_URL: postgresql://ledger:ledger@db:5432/ledger
+      # Migrations run as the schema owner. The API itself connects as zerosum_api, a
+      # login that migrate creates as a member of the least-privilege zerosum_app role.
+      MIGRATION_DATABASE_URL: postgresql://ledger:ledger@db:5432/ledger
+      APP_DB_USER: zerosum_api
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-dev-app-password}
+      DATABASE_URL: postgresql://zerosum_api:${APP_DB_PASSWORD:-dev-app-password}@db:5432/ledger
       # Local-development value only. Set a long random secret anywhere else.
       ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
       # The demo console at http://localhost:8000/ and self-serve sandbox tenants.
