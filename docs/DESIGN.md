@@ -14,9 +14,9 @@ contention, and every claim is backed by a test or a measurement.**
 - History is immutable and auditable; any past balance can be reconstructed.
 - Reads of current balances are O(1).
 
-**Non-goals (for now)**: FX and event streaming to downstream systems. §14 covers how
-they'd fit in. (Authentication and multi-tenancy were added later, see §9, and pending
-transfers after that, see §11.)
+**Non-goals (for now)**: FX, and streaming events to other internal systems (CDC). §15
+covers how they'd fit in. (Added later: authentication and multi-tenancy in §9, pending
+transfers in §11, and webhooks for clients in §14.)
 
 ---
 
@@ -475,15 +475,122 @@ I haven't done a controlled before/after throughput comparison.
 
 ---
 
-## 14. What I'd build next
+## 14. Webhooks: a transactional outbox
 
-- **Outbox for events:** write `ledger_events` in the same transaction and stream them out
-  with a relay or logical replication (CDC). This gives at-least-once delivery without
-  dual writes.
+Clients need to hear about changes: a hold the sweeper expired, a transfer another
+system posted. The classic way to get this wrong is a **dual write**: commit the
+transfer, then publish the event. A crash between the two loses the event. Publishing
+first announces a transfer that might still roll back.
+
+**The outbox.** `webhooks.emit()` runs *inside* the money transaction. One statement
+inserts the event and one `webhook_deliveries` row for each subscribed endpoint:
+
+```sql
+WITH e AS (INSERT INTO events (tenant_id, type, data) ... RETURNING id, tenant_id, type)
+INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event_id)
+SELECT e.tenant_id, w.id, e.id FROM e JOIN webhook_endpoints w ON ... -- subscribed, active
+```
+
+So the event commits if and only if the money does. Tests check both directions: no event
+for a rejected or replayed request, and exactly one `transaction.posted` per committed
+transaction after 30 concurrent withdrawals race for a balance that covers 10.
+
+Events: `transaction.posted` (transfers, transactions, reversals, captures, race
+attempts), and `hold.created`, `hold.posted`, `hold.voided`, `hold.expired`. The sweeper
+emits `hold.expired` for its whole batch in the same statement shape. Events are immutable
+(trigger), and the API's role can only insert and read them.
+
+**Keeping the hot path cheap.** The outbox adds one statement to every transfer, so it
+was designed around the lesson from §5:
+
+- `events.tenant_id` has no FK to `tenants` (the same reasoning as
+  `transactions.tenant_id`).
+- `webhook_deliveries.endpoint_id` has no FK to `webhook_endpoints`. An FK check would
+  KEY SHARE-lock the endpoint row on every transfer: one hot row per tenant, which is the
+  MultiXact pile-up again. The only writer is the `INSERT … SELECT` above, which joins on
+  the tenant's own endpoints, and endpoints are never deleted (only disabled), so the
+  reference can't dangle.
+- The FK from deliveries to `events` stays. It points at a row this same transaction just
+  inserted, so there's nothing to contend for.
+
+**Measured cost.** This was an A/B test against the same database: the `main` image and
+this one, alternating, two 15-second runs each, 1,000 wallets, 32 clients, and tenants
+with no endpoints. `main` reached 837 and 913 req/s, the outbox build 720 and 720: about
+**18% lower throughput** on the hottest path, with every run's reconciliation clean. That
+is the price of one more statement per transfer, carrying a ~0.5 KB jsonb payload. I
+haven't profiled which part dominates. §15 lists two ways to win it back. I kept the
+simple version because it's correct, and the cost is known rather than guessed.
+
+**Delivery.** A dispatcher runs in every API worker, like the hold sweeper:
+
+1. **Claim.** One statement: `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)`
+   increments `attempts` and pushes `next_attempt_at` 60 s ahead as a *lease*. Concurrent
+   dispatchers get disjoint batches. A dispatcher that dies mid-send just lets its lease
+   lapse, and another one retries. That makes delivery at least once, so receivers dedupe
+   on `Zerosum-Event-Id`.
+2. **Send** with no transaction open and the pooled connection returned, so a slow
+   receiver can't hold locks or starve the pool. The timeout is 5 s and redirects are not
+   followed.
+3. **Record** the outcome with `WHERE id = … AND attempts = <the claimed attempt>`. If
+   the lease lapsed and a newer attempt has started, the stale result is discarded instead
+   of overwriting it (there's a test for exactly this).
+
+A 2xx counts as delivered. Anything else is retried after 5 s, 30 s, 2 min, 10 min,
+30 min, 2 h and 6 h, each with ±20% jitter: 8 attempts over about 9 hours. After that the
+delivery is marked `failed`, and `POST /webhook-deliveries/{id}/retry` starts a fresh
+round. Disabling an endpoint fails its pending deliveries. A test runs six dispatchers
+against 40 deliveries and checks each event arrives exactly once.
+
+**Ordering is not guaranteed**, and the docs say so. Retries reorder deliveries, and
+uuidv7 ids follow insert time, not commit time. Receivers should treat events as "this
+resource changed", and either use the payload's state or re-fetch the resource. `GET
+/events` offers the same feed for polling and catch-up.
+
+**Signatures.** `Zerosum-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`.
+The timestamp is inside the MAC, so a captured request can't be replayed after the
+receiver's tolerance window (5 minutes in `verify_signature`). Several `v1` values are
+accepted, to allow secret rotation. Unlike API keys, the secret must be stored in
+plaintext because signing needs it. Encrypting it at rest is in §15.
+
+**SSRF.** Webhook URLs are chosen by tenants, so without a guard the server could be made
+to request `http://169.254.169.254/` (cloud credentials), `localhost:5432`, or the admin
+API. The guards:
+
+- Registration rejects non-https URLs, embedded credentials, and literal private,
+  loopback, link-local or reserved IPs (IPv4-mapped IPv6 included).
+- Hostnames are resolved again before **every** send, and all their addresses must be
+  public. A name can be re-pointed after registration.
+- Redirects are never followed, the HTTP client ignores proxy environment variables,
+  and response bodies are never stored.
+
+The remaining gap is DNS rebinding between our check and the HTTP client's own lookup.
+Closing it means connecting to the checked IP while sending the original hostname for
+TLS, or routing egress through a filtering proxy. `WEBHOOK_ALLOW_PRIVATE_URLS` turns the
+guard off for local development (docker-compose sets it so the console's receiver on
+localhost works). It must stay off in production.
+
+**Demo.** The console's Webhooks tab subscribes a throwaway receiver hosted by the API
+itself (`/demo/sinks/…`, demo mode only). It can make the next two deliveries fail, so you
+watch them retry and land. It checks every signature in the browser with WebCrypto.
+
+---
+
+## 15. What I'd build next
+
+- **Event streaming to internal systems:** relay the `events` outbox to Kafka, or read it
+  with logical replication (CDC), for consumers that need more than webhooks.
+- **Encrypt webhook secrets at rest** with a KMS-held key, and add an endpoint to rotate
+  them, with an overlap window (receivers already accept several `v1` signatures).
+- **Win back the outbox's ~18% (§14):** fold the event insert into the same statement as
+  the entries insert (one round trip fewer per transfer), and for immutable resources
+  store a reference rather than a copy of the payload. Profile first to see which
+  matters.
+- **Retention for `events` and `webhook_deliveries`:** partition by month and drop old
+  partitions once their deliveries are settled.
 - **Partitioning `entries`** by month once it reaches hundreds of millions of rows.
 - **PgBouncer** in transaction-pooling mode once (instances × pool size) approaches
   `max_connections`.
 - **Pagination consistency:** keyset pagination by entry id is stable, but a transaction
   that commits late can get a lower id than one already returned. History pages don't
-  care. A change-feed consumer would need a commit-ordered sequence instead (e.g. from the
-  outbox).
+  care. A change-feed consumer would need a commit-ordered sequence instead, which applies to
+  `GET /events` too.

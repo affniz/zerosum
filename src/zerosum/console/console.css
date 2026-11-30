@@ -354,6 +354,47 @@ select { appearance: none; padding-right: 28px; background-image: linear-gradien
 .hold-note { grid-column: 1 / -1; color: var(--faint); font-size: 12px; }
 .hold.resolved { opacity: 0.72; }
 
+/* --------------------------------------------------------------- webhooks */
+.tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+.hooks-setup { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.endpoint-card {
+  display: grid; gap: 8px; padding: 12px 14px; border-radius: 10px; margin-bottom: 16px;
+  border: 1px solid var(--line-2); background: #0b0e0c;
+}
+.endpoint-row { display: grid; grid-template-columns: 70px minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.endpoint-row .eyebrow { color: var(--faint); }
+.endpoint-row code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.endpoint-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+.hooks-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+@media (max-width: 760px) { .hooks-grid { grid-template-columns: 1fr; } }
+h3.sub { font-size: 12.5px; font-weight: 600; margin: 0 0 8px; }
+.deliveries, .received { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.deliveries:empty::before { content: "Nothing yet. Move some money and watch."; color: var(--faint); font-size: 12.5px; }
+.received:empty::before { content: "Waiting for the first request…"; color: var(--faint); font-size: 12.5px; }
+.dl, .rx {
+  border: 1px solid var(--line); border-radius: 9px; background: var(--raise);
+  padding: 8px 10px; font-size: 12.5px; animation: rise 0.25s ease-out;
+}
+.dl-top, .rx-top { display: flex; align-items: center; gap: 8px; }
+.dl-type, .rx-type { font-family: var(--mono); font-size: 12px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-meta, .rx-meta { color: var(--faint); font-size: 11.5px; margin-top: 4px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dl-meta b { color: var(--muted); font-weight: 500; }
+.status-delivered { color: var(--mint); background: var(--mint-dim); }
+.status-failed { color: var(--red); background: var(--red-dim); }
+.dl.fresh-attempt { border-color: rgba(255, 184, 77, 0.45); }
+.code { font: 700 10.5px/1 var(--mono); padding: 3px 5px; border-radius: 4px; }
+.code-2 { color: var(--mint); background: var(--mint-dim); }
+.code-5, .code-4 { color: var(--red); background: var(--red-dim); }
+.sig { font: 600 10.5px/1 var(--mono); padding: 3px 6px; border-radius: 4px; }
+.sig-ok { color: var(--mint); background: var(--mint-dim); }
+.sig-bad { color: var(--red); background: var(--red-dim); }
+.sig-na { color: var(--faint); background: rgba(140, 152, 145, 0.12); }
+.rx details summary { cursor: pointer; color: var(--faint); font-size: 11.5px; margin-top: 4px; list-style: none; }
+.rx details summary::-webkit-details-marker { display: none; }
+.rx details summary::before { content: "▸ "; }
+.rx details[open] summary::before { content: "▾ "; }
+.rx pre.json { margin-top: 6px; max-height: 200px; }
+
 /* ------------------------------------------------------------------- race */
 .race-controls { display: grid; grid-template-columns: 150px 150px minmax(160px, 1fr) auto; gap: 12px; align-items: end; }
 .field-range input { padding: 0; height: 36px; background: none; border: none; accent-color: var(--violet); box-shadow: none; }

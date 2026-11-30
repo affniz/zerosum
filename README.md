@@ -35,11 +35,16 @@ POST /transfers   Idempotency-Key: 6f1c...
   let them expire. Holds and transfers compete for one *available* balance, so held
   money can't be spent twice. Expired holds are released by a sweeper in every API worker,
   coordinated only by `FOR UPDATE SKIP LOCKED`.
+- **Webhooks through a transactional outbox.** Each event is written in the same
+  database transaction as the money it describes, so it can't be lost or announced
+  early. Deliveries are signed with HMAC, at least once, retried with backoff, and
+  guarded against SSRF. Concurrent dispatchers coordinate through `SKIP LOCKED` leases.
 - **Bounded waiting.** Lock, statement, idle-transaction and connection-pool timeouts fail
   fast with a retry-safe `503` instead of letting a stuck account hang the service.
 - **A live console to try it.** `make up` and open http://localhost:8000/ for a one-click
-  sandbox. Move money, place holds, retry with the same Idempotency-Key, and race 50
-  withdrawals against one balance, while a panel shows every HTTP request the page makes.
+  sandbox. Move money, place holds, retry with the same Idempotency-Key, race 50
+  withdrawals against one balance, and watch signed webhooks fail, retry and land. A
+  panel shows every HTTP request the page makes.
 - **Measured performance.** A load test that checks the ledger is still consistent
   afterwards, plus a profiled investigation of hot-row contention (see
   [Benchmarks](#benchmarks)).
@@ -124,6 +129,11 @@ need the operator token (`ADMIN_TOKEN`).
 | `GET /holds/{id}` | A hold and its status: `pending`, `posted`, `voided` or `expired` |
 | `POST /holds/{id}/post` | Capture all or part (`amount`); the rest is released. **Requires `Idempotency-Key`** |
 | `POST /holds/{id}/void` | Release a pending hold (idempotent) |
+| `POST /webhook-endpoints` | Subscribe a URL to events (all, or a list of `event_types`). Returns the signing secret once |
+| `GET /webhook-endpoints` · `DELETE /webhook-endpoints/{id}` | List · disable (pending deliveries are failed) |
+| `GET /webhook-deliveries?endpoint_id=` | Delivery attempts, status and last error, newest first |
+| `POST /webhook-deliveries/{id}/retry` | Retry a failed delivery |
+| `GET /events?cursor=` · `GET /events/{id}` | The event feed webhooks deliver, for polling or catch-up |
 | `POST /admin/tenants` | Create a tenant and its first API key *(admin)* |
 | `POST /admin/tenants/{id}/api-keys` | Issue another key, e.g. to rotate *(admin)* |
 | `DELETE /admin/api-keys/{id}` | Revoke a key *(admin)* |
@@ -135,7 +145,7 @@ need the operator token (`ADMIN_TOKEN`).
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) `application/problem+json`
 with a stable `code`, e.g. `insufficient_funds`, `idempotency_key_reused`,
 `already_reversed`, `currency_mismatch`, `hold_not_pending`, `hold_expired`,
-`exceeds_hold`, `unauthorized`, `lock_timeout`, `rate_limited`. Every `503`
+`exceeds_hold`, `invalid_webhook_url`, `unauthorized`, `lock_timeout`, `rate_limited`. Every `503`
 carries `Retry-After` and means nothing was written.
 
 *Demo only* routes, and the console at `/`, exist only when `DEMO_ENABLED=true` (the
@@ -149,6 +159,7 @@ docker-compose default). Leave it off in production.
 | Opposing transfers deadlock | Account rows are always locked in sorted-id order |
 | A retry or double-click moves money twice | `INSERT … ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`. Concurrent duplicates wait on the unique index, then replay |
 | A bug or SQL injection in the API rewrites history | The API's database role has no `UPDATE`/`DELETE`/`TRUNCATE` on `entries` or `transactions`, can't disable triggers, and can update only the running totals on `accounts` |
+| A client misses an event, or hears about money that never moved | Transactional outbox: the event and its deliveries are inserted in the same database transaction as the money, so they commit or roll back together |
 | One tenant touches another's money | Every query is scoped by tenant, and composite FKs `(account_id, tenant_id, currency)` / `(transaction_id, tenant_id)` reject cross-tenant entries even from raw SQL |
 | A stuck lock or slow query hangs requests | `lock_timeout` 2 s, `statement_timeout` 5 s, idle-in-transaction 10 s and pool-wait 5 s, each mapped to `503` + `Retry-After`. The transaction rolled back, so retrying with the same key is safe |
 | Held funds get spent anyway | The overdraft `CHECK` applies to `available` (posted balance minus pending outflows), so holds and transfers compete for one number |
@@ -162,7 +173,7 @@ docker-compose default). Leave it off in production.
 
 ## Do the tests actually catch bugs?
 
-92 tests, all running against real Postgres (a throwaway database per test run). To make
+152 tests, all running against real Postgres (a throwaway database per test run). To make
 sure they test what they claim, I broke the implementation on purpose and confirmed the
 right tests fail:
 
@@ -176,6 +187,9 @@ right tests fail:
 | Leave the overdraft rule on `balance` instead of `available` | 4 hold tests fail: held funds become spendable |
 | Posting a hold forgets to release its pending amount | 5 hold tests fail, including reconciliation |
 | Drop the row lock when posting a hold | The double capture is *still* stopped by the database (pending-total CHECK and status trigger), but the losers get 500s instead of 409s, so 2 race tests fail |
+| Write the webhook event *after* the money commits (a dual write) | `test_if_the_event_cannot_be_written_the_money_does_not_move` fails: the transfer commits even though its event was lost |
+| Claim deliveries without `SKIP LOCKED` | `test_concurrent_dispatchers_deliver_each_event_once` fails in 3 of 3 runs: concurrent dispatchers send the same event twice |
+| Record a delivery's result without checking which attempt it belongs to | `test_a_stale_claim_cannot_overwrite_a_newer_attempt` fails: a lapsed dispatcher's late failure overwrites the attempt in flight |
 
 ```bash
 make test        # starts Postgres if needed, then runs pytest (~15 s)
@@ -194,6 +208,10 @@ negative wallet, and `/reconciliation` clean. Every run below passed all four ch
 | 1,000 | 32 | 13,937 | 928 req/s | 28.2 ms | 73.9 ms | 121.4 ms |
 | 1,000 | 64 | 9,116 | 605 req/s | 60.6 ms | 325.1 ms | 543.1 ms |
 | **2** (hot) | 32 | 8,199 | 545 req/s | 38.3 ms | 176.4 ms | 296.9 ms |
+
+These numbers predate the webhook outbox. Writing an event in every transfer costs about
+18% of throughput at 32 clients (A/B on the same database: 837/913 → 720/720 req/s). See
+[DESIGN.md §14](docs/DESIGN.md#14-webhooks-a-transactional-outbox).
 
 *Measured on an M1 MacBook (8 cores). Postgres, 4 API workers and the load generator all
 share that machine through Docker Desktop. Treat this as a co-located lower bound, not a
@@ -233,18 +251,21 @@ src/zerosum/
   migrations/0003_holds.sql    pending totals, available balance, holds + state-machine trigger
   migrations/0004_sandbox.sql  sandbox signup log (rate limiting), account listing index
   migrations/0005_app_role.sql least-privilege zerosum_app role and its exact grants
+  migrations/0006_webhooks.sql events outbox, endpoints, deliveries (+ demo receiver)
   service.py                 posting, idempotency, locking, reconciliation
   tenants.py                 tenant + API-key management, cached key authentication
   holds.py                   pending transfers: create, post, void, SKIP LOCKED expiry
-  demo.py                    sandbox signup (rate limited) and the concurrency race
+  webhooks.py                outbox writes, SKIP LOCKED dispatcher, signing, SSRF guard
+  demo.py                    sandbox signup (rate limited), the race, a webhook receiver
   console/                   the demo console: one HTML page, CSS and vanilla JS, no build step
   api.py                     FastAPI routes, problem+json errors, metrics endpoint
   schemas.py                 strict request/response models
   metrics.py                 pure-ASGI latency middleware + business counters
   migrate.py                 forward-only migrations behind an advisory lock;
                              provisions the API's least-privilege login
-tests/                       127 tests: API, auth/isolation, holds, idempotency,
-                             concurrency, timeouts, raw-SQL attacks, privileges, demo
+tests/                       152 tests: API, auth/isolation, holds, idempotency,
+                             concurrency, timeouts, raw-SQL attacks, privileges,
+                             webhooks, demo
 scripts/loadtest.py          multi-process load generator + post-run consistency check
 scripts/hot_row_probe.sh     MultiXact / wait-event probe for the hot-account case
 docs/DESIGN.md               decisions, trade-offs, and what I'd build next

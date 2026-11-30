@@ -7,16 +7,18 @@ guarantees visible from a browser.
 
 import asyncio
 import hashlib
+import secrets
 import time
 from uuid import UUID, uuid4
 
 from psycopg import AsyncConnection
 from psycopg import errors as pg_errors
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 from psycopg_pool import PoolTimeout as PgPoolTimeout
 
 from . import service, tenants
-from .errors import CurrencyMismatch, LedgerError, RateLimited
+from .errors import CurrencyMismatch, LedgerError, NotFound, RateLimited
 from .service import EntryInput
 
 _SIGNUP_LOCK = "zerosum.sandbox_signup"
@@ -190,3 +192,81 @@ def _peak_overlap(results: list[dict]) -> int:
         current += step
         peak = max(peak, current)
     return peak
+
+
+# ---------------------------------------------------------------------------------------
+# Webhook sink: a built-in receiver, so the console can show deliveries arriving
+# ---------------------------------------------------------------------------------------
+_KEPT_HEADERS = ("content-type", "user-agent")
+MAX_SINK_BODY = 65536
+
+
+def _sink_url(base_url: str, token: str) -> str:
+    return f"{base_url}demo/sinks/{token}/receive"
+
+
+async def create_sink(conn: AsyncConnection, tenant_id: UUID, *, base_url: str) -> dict:
+    token = secrets.token_urlsafe(18)
+    await conn.execute(
+        "INSERT INTO demo_sinks (token, tenant_id) VALUES (%s, %s)", (token, tenant_id)
+    )
+    return {"token": token, "url": _sink_url(base_url, token), "fail_next": 0}
+
+
+async def fail_next(
+    conn: AsyncConnection, tenant_id: UUID, token: str, count: int, *, base_url: str
+) -> dict:
+    cur = await conn.execute(
+        """
+        UPDATE demo_sinks SET fail_next = %s
+         WHERE token = %s AND tenant_id = %s RETURNING token, fail_next
+        """,
+        (count, token, tenant_id),
+    )
+    sink = await cur.fetchone()
+    if sink is None:
+        raise NotFound("no such sink")
+    return {**sink, "url": _sink_url(base_url, token)}
+
+
+async def sink_requests(
+    conn: AsyncConnection, tenant_id: UUID, token: str, *, limit: int = 50
+) -> list[dict]:
+    cur = await conn.execute(
+        """
+        SELECT r.id, r.headers, r.body, r.responded_with, r.received_at
+          FROM demo_sink_requests r JOIN demo_sinks s ON s.token = r.token
+         WHERE r.token = %s AND s.tenant_id = %s
+         ORDER BY r.id DESC LIMIT %s
+        """,
+        (token, tenant_id, limit),
+    )
+    return await cur.fetchall()
+
+
+async def receive(conn: AsyncConnection, token: str, headers: dict[str, str], body: str) -> int:
+    """Record a request and pick the status to answer with: 500 while failures are queued."""
+    kept = {k: v for k, v in headers.items() if k in _KEPT_HEADERS or k.startswith("zerosum-")}
+    async with conn.transaction():
+        cur = await conn.execute(
+            """
+            UPDATE demo_sinks SET fail_next = fail_next - 1
+             WHERE token = %s AND fail_next > 0 RETURNING token
+            """,
+            (token,),
+        )
+        if await cur.fetchone():
+            status = 500
+        else:
+            cur = await conn.execute("SELECT 1 FROM demo_sinks WHERE token = %s", (token,))
+            if await cur.fetchone() is None:
+                raise NotFound("no such sink")
+            status = 200
+        await conn.execute(
+            """
+            INSERT INTO demo_sink_requests (token, headers, body, responded_with)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (token, Jsonb(kept), body, status),
+        )
+    return status

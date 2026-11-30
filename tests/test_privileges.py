@@ -21,7 +21,10 @@ EXPECTED_PRIVILEGES = {
         ["credits_pending", "credits_posted", "debits_pending", "debits_posted"],
     ),
     "api_keys": (["INSERT", "SELECT"], ["revoked_at"]),
+    "demo_sink_requests": (["INSERT", "SELECT"], []),
+    "demo_sinks": (["INSERT", "SELECT"], ["fail_next"]),
     "entries": (["INSERT", "SELECT"], []),
+    "events": (["INSERT", "SELECT"], []),
     "holds": (
         ["INSERT", "SELECT"],
         ["posted_amount", "posted_transaction_id", "resolved_at", "status"],
@@ -30,6 +33,19 @@ EXPECTED_PRIVILEGES = {
     "schema_migrations": ([], []),
     "tenants": (["INSERT", "SELECT"], []),
     "transactions": (["INSERT", "SELECT"], []),
+    "webhook_deliveries": (
+        ["INSERT", "SELECT"],
+        [
+            "attempts",
+            "delivered_at",
+            "last_attempt_at",
+            "last_error",
+            "last_status_code",
+            "next_attempt_at",
+            "status",
+        ],
+    ),
+    "webhook_endpoints": (["INSERT", "SELECT"], ["disabled_at"]),
 }
 
 

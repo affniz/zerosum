@@ -33,6 +33,13 @@ class Settings:
     sandbox_signups_per_client_per_hour: int = 10
     sandbox_signups_per_hour: int = 500
 
+    # How often each API worker looks for due webhook deliveries (0 disables dispatch).
+    webhook_dispatch_interval_s: float = 1.0
+    webhook_timeout_s: float = 5.0
+    # Allow http:// and private/loopback destinations. Local development and tests only:
+    # in production this would let a tenant aim requests at your internal network.
+    webhook_allow_private_urls: bool = False
+
     @property
     def connection_options(self) -> str:
         return (
@@ -58,4 +65,8 @@ class Settings:
             demo_enabled=env("DEMO_ENABLED", "").lower() in {"1", "true", "yes"},
             sandbox_signups_per_client_per_hour=int(env("SANDBOX_SIGNUPS_PER_CLIENT", "10")),
             sandbox_signups_per_hour=int(env("SANDBOX_SIGNUPS_PER_HOUR", "500")),
+            webhook_dispatch_interval_s=float(env("WEBHOOK_DISPATCH_INTERVAL_S", "1")),
+            webhook_timeout_s=float(env("WEBHOOK_TIMEOUT_S", "5")),
+            webhook_allow_private_urls=env("WEBHOOK_ALLOW_PRIVATE_URLS", "").lower()
+            in {"1", "true", "yes"},
         )

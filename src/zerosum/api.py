@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -25,7 +26,7 @@ from psycopg_pool import AsyncConnectionPool
 from psycopg_pool import PoolTimeout as PgPoolTimeout
 from starlette.staticfiles import StaticFiles
 
-from . import __version__, demo, holds, metrics, service, tenants
+from . import __version__, demo, holds, metrics, service, tenants, webhooks
 from .config import Settings
 from .errors import (
     Forbidden,
@@ -43,7 +44,10 @@ from .schemas import (
     ApiKeyCreate,
     ApiKeyCreated,
     Balance,
+    DeliveryPage,
     EntryPage,
+    Event,
+    EventPage,
     Hold,
     HoldCreate,
     HoldPost,
@@ -51,11 +55,18 @@ from .schemas import (
     RaceResult,
     ReconciliationReport,
     ReversalCreate,
+    Sink,
+    SinkFail,
+    SinkRequest,
     TenantCreate,
     TenantCreated,
     Transaction,
     TransactionCreate,
     TransferCreate,
+    WebhookDelivery,
+    WebhookEndpoint,
+    WebhookEndpointCreate,
+    WebhookEndpointCreated,
 )
 from .service import EntryInput
 
@@ -324,6 +335,85 @@ async def void_hold(hold_id: UUID, conn: Conn, tenant: Tenant) -> dict:
     return await holds.void_hold(conn, tenant, hold_id)
 
 
+# --- webhooks and events -----------------------------------------------------------------
+@router.post(
+    "/webhook-endpoints", status_code=201, response_model=WebhookEndpointCreated, tags=["webhooks"]
+)
+async def create_webhook_endpoint(
+    body: WebhookEndpointCreate, request: Request, conn: Conn, tenant: Tenant
+) -> dict:
+    """Subscribe a URL to events. The signing secret is returned only in this response.
+
+    Each delivery is a POST with the event as JSON and a `Zerosum-Signature` header
+    (`t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`). Delivery is at least once,
+    so dedupe on `Zerosum-Event-Id`. Any 2xx counts as delivered. Anything else is retried
+    with backoff: 8 attempts over about 9 hours.
+    """
+    return await webhooks.create_endpoint(
+        conn,
+        tenant,
+        url=body.url,
+        event_types=list(body.event_types),
+        description=body.description,
+        allow_private=request.app.state.settings.webhook_allow_private_urls,
+    )
+
+
+@router.get("/webhook-endpoints", response_model=list[WebhookEndpoint], tags=["webhooks"])
+async def list_webhook_endpoints(conn: Conn, tenant: Tenant) -> list[dict]:
+    return await webhooks.list_endpoints(conn, tenant)
+
+
+@router.get("/webhook-endpoints/{endpoint_id}", response_model=WebhookEndpoint, tags=["webhooks"])
+async def get_webhook_endpoint(endpoint_id: UUID, conn: Conn, tenant: Tenant) -> dict:
+    return await webhooks.get_endpoint(conn, tenant, endpoint_id)
+
+
+@router.delete("/webhook-endpoints/{endpoint_id}", status_code=204, tags=["webhooks"])
+async def disable_webhook_endpoint(endpoint_id: UUID, conn: Conn, tenant: Tenant) -> Response:
+    """Stop sending to this endpoint. Undelivered deliveries are marked failed."""
+    await webhooks.disable_endpoint(conn, tenant, endpoint_id)
+    return Response(status_code=204)
+
+
+@router.get("/webhook-deliveries", response_model=DeliveryPage, tags=["webhooks"])
+async def list_webhook_deliveries(
+    conn: Conn,
+    tenant: Tenant,
+    endpoint_id: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: Annotated[UUID | None, Query(description="next_cursor from the last page")] = None,
+) -> dict:
+    """Newest first."""
+    return await webhooks.list_deliveries(
+        conn, tenant, endpoint_id=endpoint_id, limit=limit, before=cursor
+    )
+
+
+@router.post(
+    "/webhook-deliveries/{delivery_id}/retry", response_model=WebhookDelivery, tags=["webhooks"]
+)
+async def retry_webhook_delivery(delivery_id: UUID, conn: Conn, tenant: Tenant) -> dict:
+    """Send a failed delivery again, starting a fresh round of attempts."""
+    return await webhooks.retry_delivery(conn, tenant, delivery_id)
+
+
+@router.get("/events", response_model=EventPage, tags=["webhooks"])
+async def list_events(
+    conn: Conn,
+    tenant: Tenant,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: Annotated[UUID | None, Query(description="next_cursor from the last page")] = None,
+) -> dict:
+    """Every event, oldest first: the feed webhooks deliver, for polling or catching up."""
+    return await webhooks.list_events(conn, tenant, limit=limit, after=cursor)
+
+
+@router.get("/events/{event_id}", response_model=Event, tags=["webhooks"])
+async def get_event(event_id: UUID, conn: Conn, tenant: Tenant) -> dict:
+    return await webhooks.get_event(conn, tenant, event_id)
+
+
 # --- admin (operator) API -----------------------------------------------------------------
 @admin.post("/tenants", status_code=201, response_model=TenantCreated)
 async def create_tenant(body: TenantCreate, conn: Conn) -> dict:
@@ -395,6 +485,34 @@ async def race(body: RaceCreate, request: Request, conn: Conn, tenant: Tenant) -
         # Leave half the worker's pool for everyone else's requests.
         concurrency=max(2, settings.pool_max_size // 2),
     )
+
+
+@demo_tenant.post("/demo/sinks", status_code=201, response_model=Sink)
+async def create_sink(request: Request, conn: Conn, tenant: Tenant) -> dict:
+    """A throwaway webhook receiver hosted here, to point an endpoint at."""
+    return await demo.create_sink(conn, tenant, base_url=str(request.base_url))
+
+
+@demo_tenant.post("/demo/sinks/{token}/fail", response_model=Sink)
+async def fail_sink(
+    token: str, body: SinkFail, request: Request, conn: Conn, tenant: Tenant
+) -> dict:
+    """Make the sink answer 500 to its next `count` requests, to watch retries happen."""
+    return await demo.fail_next(conn, tenant, token, body.count, base_url=str(request.base_url))
+
+
+@demo_tenant.get("/demo/sinks/{token}/requests", response_model=list[SinkRequest])
+async def sink_requests(token: str, conn: Conn, tenant: Tenant) -> list[dict]:
+    return await demo.sink_requests(conn, tenant, token)
+
+
+@demo_public.post("/demo/sinks/{token}/receive", include_in_schema=False)
+async def sink_receive(token: str, request: Request, conn: Conn) -> Response:
+    body = await request.body()
+    if len(body) > demo.MAX_SINK_BODY:
+        return Response(status_code=413)
+    status = await demo.receive(conn, token, dict(request.headers), body.decode(errors="replace"))
+    return Response(status_code=status)
 
 
 # --- unauthenticated operational endpoints (keep /metrics off the public internet) --------
@@ -510,18 +628,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.pool = pool
         app.state.settings = settings
         app.state.authenticator = tenants.ApiKeyAuthenticator(settings.api_key_cache_ttl_s)
-        sweeper = (
-            asyncio.create_task(_sweep_expired_holds(pool, settings.hold_sweep_interval_s))
-            if settings.hold_sweep_interval_s > 0
-            else None
+        # trust_env=False: no proxy settings or .netrc credentials leak into deliveries.
+        app.state.webhook_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=50), trust_env=False
         )
+        background = []
+        if settings.hold_sweep_interval_s > 0:
+            background.append(
+                asyncio.create_task(_sweep_expired_holds(pool, settings.hold_sweep_interval_s))
+            )
+        if settings.webhook_dispatch_interval_s > 0:
+            background.append(
+                asyncio.create_task(
+                    webhooks.run_dispatcher(
+                        pool,
+                        app.state.webhook_client,
+                        interval_s=settings.webhook_dispatch_interval_s,
+                        allow_private=settings.webhook_allow_private_urls,
+                        timeout_s=settings.webhook_timeout_s,
+                    )
+                )
+            )
         try:
             yield
         finally:
-            if sweeper:
-                sweeper.cancel()
+            for task in background:
+                task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await sweeper
+                    await task
+            await app.state.webhook_client.aclose()
             await pool.close()
 
     app = FastAPI(

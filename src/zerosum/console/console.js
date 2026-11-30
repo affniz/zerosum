@@ -26,6 +26,7 @@ const state = {
   entriesCursor: null,
   seenEntries: new Set(),
   lastTransfer: null, // { body, key } of the last fresh transfer
+  webhook: null, // { endpointId, secret, sinkToken, url } of the test endpoint
 };
 
 // ---------------------------------------------------------------------------------- DOM
@@ -85,8 +86,8 @@ function parseMoney(value) {
 
 // --------------------------------------------------------------------------- persistence
 function save() {
-  const { key, prefix, roles, holds } = state;
-  localStorage.setItem(STORE, JSON.stringify({ key, prefix, roles, holds: holds.slice(0, 30) }));
+  const { key, prefix, roles, holds, webhook } = state;
+  localStorage.setItem(STORE, JSON.stringify({ key, prefix, roles, webhook, holds: holds.slice(0, 30) }));
 }
 
 function load() {
@@ -821,6 +822,158 @@ function timeline(result) {
   );
 }
 
+// ------------------------------------------------------------------------ webhooks
+const encoder = new TextEncoder();
+const verified = new Map(); // sink request id -> "ok" | "bad" | "na"
+
+async function verifySignature(secret, header, body) {
+  if (!crypto.subtle || !header) return "na";
+  const fields = header.split(",").map((part) => part.split("="));
+  const t = fields.find(([k]) => k === "t")?.[1];
+  const candidates = fields.filter(([k]) => k === "v1").map(([, v]) => v);
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(`${t}.${body}`)));
+  const hex = [...mac].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const fresh = Math.abs(Date.now() / 1000 - Number(t)) < 300;
+  return candidates.includes(hex) && fresh ? "ok" : "bad";
+}
+
+async function createTestEndpoint() {
+  const button = $("#hooks-create");
+  button.disabled = true;
+  try {
+    const sink = await api("POST", "/demo/sinks");
+    if (!sink.ok) throw new Error(sink.data?.detail ?? "could not create a receiver");
+    const endpoint = await api("POST", "/webhook-endpoints", {
+      body: { url: sink.data.url, description: "Console test receiver" },
+    });
+    if (!endpoint.ok) throw new Error(endpoint.data?.detail ?? "could not subscribe");
+    state.webhook = { endpointId: endpoint.data.id, secret: endpoint.data.secret, sinkToken: sink.data.token, url: sink.data.url };
+    save();
+    renderHooksSetup();
+    toast("Subscribed. Every event from now on will be delivered here.");
+    await pollHooks();
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderHooksSetup() {
+  const hook = state.webhook;
+  $("#hooks-setup").hidden = !!hook;
+  $("#hooks").hidden = !hook;
+  if (!hook) return;
+  $("#hooks-url").textContent = hook.url;
+  $("#hooks-url").title = hook.url;
+  $("#hooks-secret").textContent = `${hook.secret.slice(0, 12)}…`;
+}
+
+async function failNext() {
+  const r = await api("POST", `/demo/sinks/${state.webhook.sinkToken}/fail`, { body: { count: 2 } });
+  if (r.ok) {
+    $("#hooks-fail-state").textContent = "The receiver will answer 500 to its next 2 requests. Now move some money.";
+    toast("Next 2 deliveries will fail, then be retried", "warn");
+  }
+}
+
+async function retryDelivery(id) {
+  const r = await api("POST", `/webhook-deliveries/${id}/retry`);
+  if (!r.ok) toast(`${r.data?.title ?? "Failed"}: ${r.data?.detail ?? ""}`, "err");
+  await pollHooks();
+}
+
+let hooksBusy = false;
+async function pollHooks() {
+  const hook = state.webhook;
+  if (!hook || hooksBusy) return;
+  hooksBusy = true;
+  try {
+    const [d, rx] = await Promise.all([
+      api("GET", `/webhook-deliveries?endpoint_id=${hook.endpointId}&limit=15`),
+      api("GET", `/demo/sinks/${hook.sinkToken}/requests`),
+    ]);
+    if (d.status === 404 || rx.status === 404) {
+      state.webhook = null;
+      save();
+      renderHooksSetup();
+      return;
+    }
+    if (d.ok) renderDeliveries(d.data.data);
+    if (rx.ok) await renderReceived(rx.data.slice(0, 15), hook.secret);
+  } finally {
+    hooksBusy = false;
+  }
+}
+
+function renderDeliveries(list) {
+  $("#hooks-dot").hidden = !list.some((d) => d.status === "pending" && d.attempts > 0);
+  const now = Date.now();
+  $("#deliveries").replaceChildren(
+    ...list.map((d) => {
+      let when = "";
+      if (d.status === "pending") {
+        const s = Math.max(0, Math.ceil((Date.parse(d.next_attempt_at) - now) / 1000));
+        when = d.attempts === 0 ? "queued" : s > 0 ? `retry in ${s}s` : "retrying…";
+      } else if (d.status === "delivered") {
+        when = `in ${Math.max(0, Date.parse(d.delivered_at) - Date.parse(d.created_at))} ms`;
+      }
+      return h(
+        "li",
+        { class: `dl${d.status === "pending" && d.attempts > 0 ? " fresh-attempt" : ""}` },
+        h("div", { class: "dl-top" }, h("span", { class: "dl-type" }, d.event_type), h("span", { class: `status status-${d.status}` }, d.status)),
+        h(
+          "div",
+          { class: "dl-meta" },
+          h("span", {}, "attempts ", h("b", {}, String(d.attempts))),
+          d.last_status_code ? h("span", { class: `code code-${String(d.last_status_code)[0]}` }, d.last_status_code) : null,
+          d.last_error && d.status !== "delivered" ? h("span", { title: d.last_error }, d.last_error.slice(0, 40)) : null,
+          when ? h("span", {}, when) : null,
+          d.status === "failed" && d.last_error !== "endpoint disabled"
+            ? h("button", { class: "mini", type: "button", onclick: () => retryDelivery(d.id) }, "retry")
+            : null,
+        ),
+      );
+    }),
+  );
+}
+
+async function renderReceived(list, secret) {
+  for (const r of list) {
+    if (!verified.has(r.id)) verified.set(r.id, await verifySignature(secret, r.headers["zerosum-signature"], r.body));
+  }
+  const sigLabel = { ok: "✓ signature", bad: "✕ signature", na: "signature n/a" };
+  $("#received").replaceChildren(
+    ...list.map((r) => {
+      let event = null;
+      try {
+        event = JSON.parse(r.body);
+      } catch {}
+      const state_ = verified.get(r.id);
+      return h(
+        "li",
+        { class: "rx" },
+        h(
+          "div",
+          { class: "rx-top" },
+          h("span", { class: `code code-${String(r.responded_with)[0]}`, title: "what the receiver answered" }, r.responded_with),
+          h("span", { class: "rx-type" }, r.headers["zerosum-event-type"] ?? "?"),
+          h("span", { class: `sig sig-${state_}`, title: "HMAC-SHA256 checked in your browser with the endpoint secret" }, sigLabel[state_]),
+        ),
+        h(
+          "div",
+          { class: "rx-meta" },
+          h("span", {}, `attempt ${r.headers["zerosum-delivery-attempt"] ?? "?"}`),
+          h("span", {}, `event ${tail(r.headers["zerosum-event-id"])}`),
+          h("span", {}, timeFmt.format(new Date(r.received_at))),
+        ),
+        event ? h("details", {}, h("summary", {}, "payload"), jsonView(event)) : null,
+      );
+    }),
+  );
+}
+
 // ------------------------------------------------------------------------- sandbox
 async function createSandbox() {
   const button = $("#create-sandbox");
@@ -913,7 +1066,11 @@ async function createSandbox() {
 
 // Forget everything about the previous sandbox, on screen and in memory.
 function resetView() {
-  Object.assign(state, { roles: {}, holds: [], accounts: [], byId: new Map(), selected: null, entriesCursor: null, lastTransfer: null });
+  Object.assign(state, { roles: {}, holds: [], accounts: [], byId: new Map(), selected: null, entriesCursor: null, lastTransfer: null, webhook: null });
+  verified.clear();
+  for (const sel of ["#deliveries", "#received"]) $(sel).replaceChildren();
+  $("#hooks-fail-state").textContent = "";
+  renderHooksSetup();
   state.holdData.clear();
   state.seenEntries.clear();
   cards.clear();
@@ -944,6 +1101,7 @@ async function enterConsole() {
   setSelect(hf, "debit", state.roles.alice);
   setSelect(hf, "credit", state.roles.merchant);
   await loadHolds();
+  renderHooksSetup();
   await selectAccount(state.roles.alice ?? state.accounts[0]?.id);
   return true;
 }
@@ -1042,6 +1200,12 @@ function bind() {
     toast(`Opened ${r.data.name}`);
   });
 
+  $("#hooks-create").addEventListener("click", createTestEndpoint);
+  $("#hooks-fail").addEventListener("click", failNext);
+  $("#hooks-copy-secret").addEventListener("click", () => copy(state.webhook.secret, "Signing secret copied"));
+  setInterval(() => {
+    if (state.key && state.webhook && !document.hidden) pollHooks();
+  }, 1500);
   setInterval(tickHolds, 250);
   setInterval(() => {
     if (state.key && !document.hidden) pollHolds();
@@ -1052,7 +1216,7 @@ async function boot() {
   bind();
   const saved = load();
   if (saved?.key) {
-    Object.assign(state, { key: saved.key, prefix: saved.prefix, roles: saved.roles ?? {}, holds: saved.holds ?? [] });
+    Object.assign(state, { key: saved.key, prefix: saved.prefix, roles: saved.roles ?? {}, holds: saved.holds ?? [], webhook: saved.webhook ?? null });
     showKey();
     if (await enterConsole()) return;
     if (!state.key) return; // sandboxGone() already showed the onboarding
