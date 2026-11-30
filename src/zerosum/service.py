@@ -20,7 +20,7 @@ from psycopg import AsyncConnection
 from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
-from . import metrics
+from . import metrics, webhooks
 from .errors import (
     AlreadyReversed,
     CurrencyMismatch,
@@ -236,6 +236,9 @@ async def post_transaction(
             # ~40% (see docs/DESIGN.md).
             await apply_account_deltas(conn, posting_deltas(entries))
             posted = await insert_entries(conn, tenant_id, header["id"], entries)
+            txn = {**header, "entries": posted}
+            # The outbox: the event and its deliveries commit with the money, or not at all.
+            await webhooks.emit(conn, [(tenant_id, "transaction.posted", {"transaction": txn})])
         # COMMIT happened here; the deferred balance trigger ran as part of it.
     except pg_errors.UniqueViolation as exc:
         if exc.diag.constraint_name == "transactions_reversed_once":
@@ -251,7 +254,7 @@ async def post_transaction(
         raise
 
     metrics.TRANSACTIONS_POSTED.inc()
-    return {**header, "entries": posted}, False
+    return txn, False
 
 
 async def reverse_transaction(

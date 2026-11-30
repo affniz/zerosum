@@ -35,6 +35,7 @@ def make_settings(database_url: str, **overrides) -> Settings:
         "admin_token": ADMIN_TOKEN,
         "api_key_cache_ttl_s": 0,  # so revocation is observable immediately
         "hold_sweep_interval_s": 0,  # tests call holds.expire_due() explicitly
+        "webhook_dispatch_interval_s": 0,  # tests call webhooks.dispatch_once() explicitly
     }
     return Settings(database_url=database_url, **(defaults | overrides))
 

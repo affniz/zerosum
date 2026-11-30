@@ -19,7 +19,7 @@ from uuid import UUID
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
-from . import metrics
+from . import metrics, webhooks
 from .errors import ExceedsHold, HoldExpired, HoldNotPending, IdempotencyKeyReused, NotFound
 from .service import (
     AccountDelta,
@@ -100,6 +100,7 @@ async def create_hold(
                 credit_account_id: AccountDelta(credits_pending=amount),
             },
         )
+        await webhooks.emit(conn, [(tenant_id, "hold.created", {"hold": hold})])
     return hold, False
 
 
@@ -164,7 +165,7 @@ async def post_hold(
         ]
         # Release the whole hold and post the captured part, as one update per account.
         await apply_account_deltas(conn, posting_deltas(entries, into=_release(hold)))
-        await insert_entries(conn, tenant_id, header["id"], entries)
+        posted_entries = await insert_entries(conn, tenant_id, header["id"], entries)
         cur = await conn.execute(
             f"""
             UPDATE holds
@@ -176,6 +177,14 @@ async def post_hold(
             (capture, header["id"], hold_id),
         )
         posted = await cur.fetchone()
+        txn = {**header, "entries": posted_entries}
+        await webhooks.emit(
+            conn,
+            [
+                (tenant_id, "transaction.posted", {"transaction": txn}),
+                (tenant_id, "hold.posted", {"hold": posted}),
+            ],
+        )
     metrics.TRANSACTIONS_POSTED.inc()
     return posted, False
 
@@ -203,7 +212,9 @@ async def void_hold(conn: AsyncConnection, tenant_id: UUID, hold_id: UUID) -> di
             """,
             (hold_id,),
         )
-        return await cur.fetchone()
+        voided = await cur.fetchone()
+        await webhooks.emit(conn, [(tenant_id, "hold.voided", {"hold": voided})])
+        return voided
 
 
 async def expire_due(conn: AsyncConnection, *, batch_size: int = 500) -> int:
@@ -231,9 +242,16 @@ async def expire_due(conn: AsyncConnection, *, batch_size: int = 500) -> int:
         for hold in due:
             _release(hold, deltas)
         await apply_account_deltas(conn, deltas)
-        await conn.execute(
-            "UPDATE holds SET status = 'expired', resolved_at = now() WHERE id = ANY(%s)",
+        cur = await conn.execute(
+            f"""
+            UPDATE holds SET status = 'expired', resolved_at = now() WHERE id = ANY(%s)
+            RETURNING tenant_id, {_HOLD_COLUMNS}
+            """,
             ([hold["id"] for hold in due],),
+        )
+        expired = await cur.fetchall()
+        await webhooks.emit(
+            conn, [(h.pop("tenant_id"), "hold.expired", {"hold": h}) for h in expired]
         )
     metrics.HOLDS_EXPIRED.inc(len(due))
     return len(due)

@@ -85,6 +85,7 @@
           <button class="tab" role="tab" id="tab-btn-transfer" aria-controls="tab-transfer" aria-selected="true" type="button">Transfer</button>
           <button class="tab" role="tab" id="tab-btn-hold" aria-controls="tab-hold" aria-selected="false" type="button">Hold</button>
           <button class="tab tab-race" role="tab" id="tab-btn-race" aria-controls="tab-race" aria-selected="false" type="button">Race <span class="tab-badge">50×</span></button>
+          <button class="tab" role="tab" id="tab-btn-hooks" aria-controls="tab-hooks" aria-selected="false" type="button">Webhooks <span class="tab-dot" id="hooks-dot" hidden></span></button>
         </div>
 
         <!-- Transfer -->
@@ -151,6 +152,42 @@
           <div class="race-status" id="race-status" aria-live="polite"></div>
           <div class="race-result" id="race-result"></div>
         </div>
+
+        <!-- Webhooks -->
+        <div class="tabpanel" role="tabpanel" id="tab-hooks" aria-labelledby="tab-btn-hooks" hidden>
+          <p class="lede">Every change writes an <b>event</b> in the same database transaction as the money: a transactional outbox. A transfer that rolls back never announces itself, and one that commits can't lose its event. A dispatcher then delivers each event <b>signed</b> and <b>at least once</b>, retrying with backoff until the receiver answers 2xx.</p>
+          <div class="hooks-setup" id="hooks-setup">
+            <button class="btn btn-primary" type="button" id="hooks-create">Create a test endpoint</button>
+            <span class="hint-inline">This server hosts a throwaway receiver for you and subscribes it to every event.</span>
+          </div>
+          <div class="hooks" id="hooks" hidden>
+            <div class="endpoint-card">
+              <div class="endpoint-row">
+                <span class="eyebrow">endpoint</span>
+                <code class="endpoint-url" id="hooks-url"></code>
+              </div>
+              <div class="endpoint-row">
+                <span class="eyebrow">secret</span>
+                <code id="hooks-secret"></code>
+                <button class="chip-btn" type="button" id="hooks-copy-secret">copy</button>
+              </div>
+              <div class="endpoint-actions">
+                <button class="btn btn-danger btn-sm" type="button" id="hooks-fail">Make the next 2 deliveries fail</button>
+                <span class="hint-inline" id="hooks-fail-state"></span>
+              </div>
+            </div>
+            <div class="hooks-grid">
+              <section>
+                <h3 class="sub">Deliveries <span class="muted">· what we sent</span></h3>
+                <ol class="deliveries" id="deliveries"></ol>
+              </section>
+              <section>
+                <h3 class="sub">Received <span class="muted">· what the endpoint saw</span></h3>
+                <ol class="received" id="received"></ol>
+              </section>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="panel" aria-labelledby="ledger-title">
@@ -187,6 +224,7 @@
           <li><b>Balanced</b> Every transaction's debits equal its credits. Postgres enforces this, not just the app.</li>
           <li><b>Exactly once</b> Retry a request as often as you like. Money moves once.</li>
           <li><b>Race-proof</b> Concurrent withdrawals can't overdraw an account.</li>
+          <li><b>Never silent</b> Every change is announced by a signed webhook, delivered at least once.</li>
         </ul>
         <div class="onboard-actions">
           <button class="btn btn-primary btn-lg" id="create-sandbox" type="button">Create my sandbox →</button>

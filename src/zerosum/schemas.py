@@ -114,6 +114,23 @@ class RaceCreate(_Input):
         return self
 
 
+EventType = Literal[
+    "transaction.posted", "hold.created", "hold.posted", "hold.voided", "hold.expired"
+]
+
+
+class WebhookEndpointCreate(_Input):
+    url: Annotated[str, StringConstraints(min_length=1, max_length=2048)]
+    event_types: list[EventType] = Field(
+        default_factory=list, max_length=10, description="Empty subscribes to every type."
+    )
+    description: Description | None = None
+
+
+class SinkFail(_Input):
+    count: Annotated[int, Field(strict=True, ge=0, le=10)] = 2
+
+
 class TenantCreate(_Input):
     name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
 
@@ -277,3 +294,64 @@ class RaceResult(BaseModel):
     before: list[Account]
     after: list[Account]
     audit: RaceAudit
+
+
+class WebhookEndpoint(BaseModel):
+    id: UUID
+    url: str
+    event_types: list[str]
+    description: str | None
+    created_at: datetime
+    disabled_at: datetime | None
+
+
+class WebhookEndpointCreated(WebhookEndpoint):
+    secret: str = Field(
+        description="Signing secret for Zerosum-Signature. Shown only once; store it now."
+    )
+
+
+class WebhookDelivery(BaseModel):
+    id: UUID
+    endpoint_id: UUID
+    event_id: UUID
+    event_type: str
+    status: Literal["pending", "delivered", "failed"]
+    attempts: int
+    next_attempt_at: datetime
+    last_attempt_at: datetime | None
+    last_status_code: int | None
+    last_error: str | None
+    delivered_at: datetime | None
+    created_at: datetime
+
+
+class DeliveryPage(BaseModel):
+    data: list[WebhookDelivery]
+    next_cursor: str | None
+
+
+class Event(BaseModel):
+    id: UUID
+    type: str
+    data: dict[str, Any]
+    created_at: datetime
+
+
+class EventPage(BaseModel):
+    data: list[Event]
+    next_cursor: str | None
+
+
+class Sink(BaseModel):
+    token: str
+    url: str
+    fail_next: int
+
+
+class SinkRequest(BaseModel):
+    id: int
+    headers: dict[str, str]
+    body: str
+    responded_with: int
+    received_at: datetime

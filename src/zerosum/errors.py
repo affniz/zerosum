@@ -89,6 +89,14 @@ class HoldExpired(LedgerError):
     status, code, title = 409, "hold_expired", "Hold has expired"
 
 
+class InvalidWebhookUrl(LedgerError):
+    status, code, title = 422, "invalid_webhook_url", "Webhook URL not allowed"
+
+
+class DeliveryNotRetryable(LedgerError):
+    status, code, title = 409, "delivery_not_retryable", "Delivery can't be retried"
+
+
 class ExceedsHold(LedgerError):
     status, code, title = 422, "exceeds_hold", "Amount exceeds the held amount"
 
