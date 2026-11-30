@@ -91,3 +91,11 @@ class HoldExpired(LedgerError):
 
 class ExceedsHold(LedgerError):
     status, code, title = 422, "exceeds_hold", "Amount exceeds the held amount"
+
+
+class RateLimited(LedgerError):
+    status, code, title = 429, "rate_limited", "Too many requests"
+
+    def __init__(self, detail: str, *, retry_after: int) -> None:
+        super().__init__(detail, retry_after=retry_after)
+        self.headers = {"Retry-After": str(retry_after)}

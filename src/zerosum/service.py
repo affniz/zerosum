@@ -93,6 +93,26 @@ async def get_account(conn: AsyncConnection, tenant_id: UUID, account_id: UUID) 
     return account
 
 
+async def list_accounts(
+    conn: AsyncConnection, tenant_id: UUID, *, limit: int, after: UUID | None
+) -> dict:
+    """The tenant's accounts, oldest first (ids are uuidv7), with keyset pagination."""
+    query = f"""
+        SELECT {_ACCOUNT_COLUMNS} FROM accounts
+         WHERE tenant_id = %s {{cursor}}
+         ORDER BY id
+         LIMIT %s
+    """
+    if after is None:
+        cur = await conn.execute(query.format(cursor=""), (tenant_id, limit + 1))
+    else:
+        cur = await conn.execute(query.format(cursor="AND id > %s"), (tenant_id, after, limit + 1))
+    rows = await cur.fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {"data": rows, "next_cursor": str(rows[-1]["id"]) if has_more else None}
+
+
 async def balance_as_of(
     conn: AsyncConnection, tenant_id: UUID, account_id: UUID, as_of: datetime
 ) -> dict:
@@ -440,6 +460,36 @@ async def apply_account_deltas(conn: AsyncConnection, deltas: dict[UUID, Account
 # ---------------------------------------------------------------------------------------
 # Reconciliation
 # ---------------------------------------------------------------------------------------
+async def audit_accounts(
+    conn: AsyncConnection, tenant_id: UUID, account_ids: list[UUID]
+) -> list[dict]:
+    """A tenant-scoped slice of reconcile(): do these accounts' cached posted totals match
+    their entries? Returns the mismatches (none, if the ledger is doing its job)."""
+    async with conn.transaction():
+        await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        cur = await conn.execute(
+            """
+            SELECT a.id AS account_id, a.debits_posted, a.credits_posted,
+                   coalesce(sum(e.amount) FILTER (WHERE e.direction = 'debit'), 0)::bigint
+                       AS entry_debits,
+                   coalesce(sum(e.amount) FILTER (WHERE e.direction = 'credit'), 0)::bigint
+                       AS entry_credits
+              FROM accounts a
+              LEFT JOIN entries e ON e.account_id = a.id
+             WHERE a.id = ANY(%s) AND a.tenant_id = %s
+             GROUP BY a.id
+            """,
+            (account_ids, tenant_id),
+        )
+        rows = await cur.fetchall()
+    return [
+        row
+        for row in rows
+        if (row["debits_posted"], row["credits_posted"])
+        != (row["entry_debits"], row["entry_credits"])
+    ]
+
+
 async def reconcile(conn: AsyncConnection) -> dict:
     """Prove the cached account totals match the entry log, every transaction balances,
     and pending totals match the open holds.

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>zerosum · live ledger console</title>
+  <meta name="description" content="Try a double-entry ledger: move money, place holds, and race 50 concurrent withdrawals against one balance.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f1311'/%3E%3Ctext x='16' y='23' font-family='Menlo,monospace' font-size='20' font-weight='700' text-anchor='middle' fill='%235ef2a8'%3E%CE%A3%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/console/console.css">
+  <script type="module" src="/console/console.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true">Σ</span>
+      <span class="brand-name">zerosum</span>
+      <span class="brand-tag">double-entry ledger · live console</span>
+    </a>
+    <div class="topbar-right">
+      <div class="keychip" id="keychip" hidden>
+        <span class="pulse" aria-hidden="true"></span>
+        <span class="keychip-label">sandbox</span>
+        <code id="key-prefix"></code>
+        <button class="chip-btn" id="copy-key" type="button" title="Copy your API key">copy key</button>
+      </div>
+      <a class="link-btn" href="/docs" target="_blank" rel="noopener">API docs ↗</a>
+      <a class="link-btn" href="https://github.com/affniz/zerosum" target="_blank" rel="noopener">Source ↗</a>
+      <button class="btn btn-ghost btn-sm" id="new-sandbox" type="button" hidden>New sandbox</button>
+    </div>
+  </header>
+
+  <section class="invariant" aria-label="Ledger invariant">
+    <div class="inv-eq">
+      <div class="inv-block">
+        <span class="inv-label">Σ debits</span>
+        <span class="inv-value num" id="inv-debits">$0.00</span>
+      </div>
+      <span class="inv-op" aria-hidden="true">−</span>
+      <div class="inv-block">
+        <span class="inv-label">Σ credits</span>
+        <span class="inv-value num" id="inv-credits">$0.00</span>
+      </div>
+      <span class="inv-op" aria-hidden="true">=</span>
+      <div class="inv-block inv-zero" id="inv-zero">
+        <span class="inv-label">always</span>
+        <span class="inv-value num" id="inv-diff">0.00</span>
+      </div>
+    </div>
+    <div class="inv-meta">
+      <span>held <b class="num" id="inv-pending">$0.00</b> in <b id="inv-holds">0</b> open holds</span>
+      <span class="inv-status" id="inv-status"><span class="pulse" aria-hidden="true"></span>balanced across <b id="inv-count">0</b> accounts</span>
+    </div>
+  </section>
+
+  <main class="layout" id="app">
+    <!-- Accounts -->
+    <section class="panel col-accounts" aria-labelledby="accounts-title">
+      <div class="panel-head">
+        <h2 id="accounts-title">Accounts</h2>
+        <button class="btn btn-ghost btn-sm" id="toggle-new-account" type="button" aria-expanded="false">+ Account</button>
+      </div>
+      <form class="new-account" id="new-account" hidden>
+        <label class="field">
+          <span>Name</span>
+          <input name="name" required maxlength="200" placeholder="Carol" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Kind</span>
+          <select name="kind">
+            <option value="credit">Wallet · credit-normal</option>
+            <option value="debit">Asset · debit-normal</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" name="overdraft"> Allow overdraft</label>
+        <button class="btn btn-primary btn-sm" type="submit">Create account</button>
+      </form>
+      <div class="account-list" id="account-list"></div>
+      <p class="hint">Bar length compares balances. The striped part is <span class="swatch-held"></span> held by pending holds, so it can't be spent.</p>
+    </section>
+
+    <!-- Actions + ledger -->
+    <section class="col-work">
+      <div class="panel">
+        <div class="tabs" role="tablist" aria-label="Actions">
+          <button class="tab" role="tab" id="tab-btn-transfer" aria-controls="tab-transfer" aria-selected="true" type="button">Transfer</button>
+          <button class="tab" role="tab" id="tab-btn-hold" aria-controls="tab-hold" aria-selected="false" type="button">Hold</button>
+          <button class="tab tab-race" role="tab" id="tab-btn-race" aria-controls="tab-race" aria-selected="false" type="button">Race <span class="tab-badge">50×</span></button>
+        </div>
+
+        <!-- Transfer -->
+        <div class="tabpanel" role="tabpanel" id="tab-transfer" aria-labelledby="tab-btn-transfer">
+          <p class="lede">Every transfer is one balanced transaction: a debit and an equal credit, committed together or not at all.</p>
+          <form id="transfer-form" class="form-grid">
+            <label class="field"><span>Debit <em>from</em></span><select name="debit" data-accounts></select></label>
+            <span class="arrow" aria-hidden="true">→</span>
+            <label class="field"><span>Credit <em>to</em></span><select name="credit" data-accounts></select></label>
+            <label class="field field-amount"><span>Amount</span><span class="money-input"><i>$</i><input name="amount" inputmode="decimal" value="25.00" required autocomplete="off"></span></label>
+            <label class="field field-wide"><span>Description</span><input name="description" maxlength="500" value="Dinner split" autocomplete="off"></label>
+            <label class="field field-wide"><span>Idempotency-Key <em>sent as a header</em></span>
+              <span class="key-input"><input name="key" class="mono" spellcheck="false" autocomplete="off"><button class="chip-btn" type="button" id="regen-key" title="New key">↻</button></span>
+            </label>
+            <div class="form-actions field-wide"><button class="btn btn-primary" type="submit">Post transfer</button></div>
+          </form>
+          <div class="result" id="transfer-result" aria-live="polite"></div>
+          <div class="idem" id="idem-panel" hidden>
+            <div class="idem-head">
+              <span class="eyebrow">Idempotency</span>
+              <span class="idem-key">last key <code id="idem-last-key"></code></span>
+            </div>
+            <p>Networks drop responses after the server has committed. Clients retry with the <b>same key</b>, and the ledger answers with the original result instead of moving the money twice.</p>
+            <div class="idem-actions">
+              <button class="btn btn-violet btn-sm" type="button" id="retry-same">↺ Retry same request</button>
+              <button class="btn btn-ghost btn-sm" type="button" id="retry-tweaked">Same key, different amount</button>
+            </div>
+            <div class="result" id="idem-result" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <!-- Hold -->
+        <div class="tabpanel" role="tabpanel" id="tab-hold" aria-labelledby="tab-btn-hold" hidden>
+          <p class="lede">A hold reserves money now and settles later, like a card authorization. The payer's <b>available</b> balance drops at once, but nothing is posted until you capture it.</p>
+          <form id="hold-form" class="form-grid">
+            <label class="field"><span>Payer <em>debit</em></span><select name="debit" data-accounts></select></label>
+            <span class="arrow" aria-hidden="true">→</span>
+            <label class="field"><span>Payee <em>credit</em></span><select name="credit" data-accounts></select></label>
+            <label class="field field-amount"><span>Amount</span><span class="money-input"><i>$</i><input name="amount" inputmode="decimal" value="40.00" required autocomplete="off"></span></label>
+            <label class="field"><span>Expires in</span>
+              <select name="expires">
+                <option value="20">20 seconds</option>
+                <option value="120" selected>2 minutes</option>
+                <option value="3600">1 hour</option>
+                <option value="604800">7 days</option>
+              </select>
+            </label>
+            <label class="field"><span>Description</span><input name="description" maxlength="500" value="Hotel pre-authorization" autocomplete="off"></label>
+            <div class="form-actions field-wide"><button class="btn btn-amber" type="submit">Place hold</button></div>
+          </form>
+          <div class="result" id="hold-result" aria-live="polite"></div>
+          <div class="holds" id="holds"></div>
+        </div>
+
+        <!-- Race -->
+        <div class="tabpanel" role="tabpanel" id="tab-race" aria-labelledby="tab-btn-race" hidden>
+          <p class="lede">Fire many withdrawals at one balance <b>at the same moment</b>. A naive read-check-write lets several read the same balance and all pass. Here each <code>UPDATE</code> takes the row lock, re-reads the latest balance, and is checked by a <code>CHECK</code> constraint, so the outcome is exact.</p>
+          <form id="race-form" class="race-controls">
+            <label class="field"><span>Starting balance</span><span class="money-input"><i>$</i><input name="start" inputmode="decimal" value="100.00" required autocomplete="off"></span></label>
+            <label class="field"><span>Each withdrawal</span><span class="money-input"><i>$</i><input name="each" inputmode="decimal" value="10.00" required autocomplete="off"></span></label>
+            <label class="field field-range"><span>Attempts <b id="attempts-out">50</b></span><input type="range" name="attempts" min="2" max="100" value="50"></label>
+            <button class="btn btn-race" type="submit" id="race-btn"><span class="bolt" aria-hidden="true">⚡</span> <span id="race-btn-label">Fire 50 at once</span></button>
+          </form>
+          <div class="race-status" id="race-status" aria-live="polite"></div>
+          <div class="race-result" id="race-result"></div>
+        </div>
+      </div>
+
+      <div class="panel" aria-labelledby="ledger-title">
+        <div class="panel-head">
+          <h2 id="ledger-title">Entries <span class="muted" id="ledger-account"></span></h2>
+          <span class="hint-inline">append-only · reversals post a mirror image</span>
+        </div>
+        <ol class="entries" id="entries"></ol>
+        <button class="btn btn-ghost btn-sm load-more" id="entries-more" type="button" hidden>Load older</button>
+      </div>
+    </section>
+
+    <!-- Wire -->
+    <aside class="panel col-wire" aria-labelledby="wire-title">
+      <div class="panel-head">
+        <h2 id="wire-title">Wire</h2>
+        <div class="wire-controls">
+          <label class="check check-sm"><input type="checkbox" id="show-reads"> show GETs</label>
+          <button class="chip-btn" id="clear-wire" type="button">clear</button>
+        </div>
+      </div>
+      <p class="hint">Every HTTP call this page makes, as it happens. Click one to see the request and response, or copy it as <code>curl</code>.</p>
+      <ol class="wire" id="wire"></ol>
+    </aside>
+  </main>
+
+  <div class="onboard" id="onboard" hidden>
+    <div class="onboard-card" role="dialog" aria-modal="true" aria-labelledby="onboard-title">
+      <div class="onboard-copy">
+        <span class="eyebrow">live demo</span>
+        <h1 id="onboard-title">A ledger you can try&nbsp;to&nbsp;break.</h1>
+        <p>Get a private sandbox: your own tenant and API key, seeded with a bank account and three wallets. Then move money, place holds, retry requests, and fire 50 withdrawals at a $100 balance at the same moment.</p>
+        <ul class="onboard-points">
+          <li><b>Balanced</b> Every transaction's debits equal its credits. Postgres enforces this, not just the app.</li>
+          <li><b>Exactly once</b> Retry a request as often as you like. Money moves once.</li>
+          <li><b>Race-proof</b> Concurrent withdrawals can't overdraw an account.</li>
+        </ul>
+        <div class="onboard-actions">
+          <button class="btn btn-primary btn-lg" id="create-sandbox" type="button">Create my sandbox →</button>
+          <button class="btn btn-ghost" id="onboard-cancel" type="button" hidden>Keep my current one</button>
+        </div>
+        <ol class="onboard-steps" id="onboard-steps"></ol>
+        <p class="onboard-error" id="onboard-error" hidden></p>
+        <p class="fine">No sign-up. Your API key stays in this browser. Sandboxes are throwaway.</p>
+      </div>
+      <div class="t-account" aria-hidden="true">
+        <div class="t-head"><span>Debit</span><span>Credit</span></div>
+        <div class="t-row" style="--i:0"><span>Cash <b>500.00</b></span><span>Alice <b>500.00</b></span></div>
+        <div class="t-row" style="--i:1"><span>Cash <b>120.00</b></span><span>Bob <b>120.00</b></span></div>
+        <div class="t-row" style="--i:2"><span>Bob <b>20.00</b></span><span>Alice <b>20.00</b></span></div>
+        <div class="t-row" style="--i:3"><span>Alice <b>35.00</b></span><span>Merchant <b>35.00</b></span></div>
+        <div class="t-foot"><span>675.00</span><span class="t-eq">=</span><span>675.00</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

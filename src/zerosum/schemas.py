@@ -101,6 +101,19 @@ class HoldPost(_Input):
     )
 
 
+class RaceCreate(_Input):
+    debit_account_id: UUID
+    credit_account_id: UUID
+    amount: Amount = Field(description="Each attempt transfers this much.")
+    attempts: Annotated[int, Field(strict=True, ge=2, le=100)] = 50
+
+    @model_validator(mode="after")
+    def _distinct_accounts(self) -> "RaceCreate":
+        if self.debit_account_id == self.credit_account_id:
+            raise ValueError("debit_account_id and credit_account_id must differ")
+        return self
+
+
 class TenantCreate(_Input):
     name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
 
@@ -123,6 +136,11 @@ class Account(BaseModel):
     debits_pending: int
     credits_pending: int
     created_at: datetime
+
+
+class AccountPage(BaseModel):
+    data: list[Account]
+    next_cursor: str | None
 
 
 class Entry(BaseModel):
@@ -231,3 +249,31 @@ class Hold(BaseModel):
     metadata: dict[str, Any]
     created_at: datetime
     resolved_at: datetime | None
+
+
+class RaceAttempt(BaseModel):
+    attempt: int
+    outcome: Literal["posted", "rejected"]
+    code: str | None = Field(description="Why a rejected attempt was rejected.")
+    transaction_id: UUID | None
+    started_ms: float = Field(description="When it got a connection, after the gate opened.")
+    finished_ms: float
+
+
+class RaceAudit(BaseModel):
+    ok: bool
+    accounts_checked: int
+    mismatches: list[AccountMismatch]
+
+
+class RaceResult(BaseModel):
+    attempts: int
+    posted: int
+    rejected: dict[str, int]
+    concurrency: int = Field(description="Attempts allowed in the database at once.")
+    peak_in_flight: int
+    elapsed_ms: float
+    results: list[RaceAttempt]
+    before: list[Account]
+    after: list[Account]
+    audit: RaceAudit
