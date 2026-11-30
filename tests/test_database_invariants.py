@@ -1,5 +1,9 @@
 """The schema defends itself: these bypass the application and write raw SQL,
-the way a buggy deploy or a well-meaning engineer in psql would."""
+the way a buggy deploy or a well-meaning engineer in psql would.
+
+Most run as the API's own least-privilege role. Where that role isn't even allowed to try
+(UPDATE on entries, say), they run as the schema owner instead, to show the triggers hold
+for a role with full table privileges too. tests/test_privileges.py covers the grants."""
 
 import uuid
 
@@ -71,11 +75,10 @@ async def test_cannot_append_entries_to_a_committed_transaction(ledger, pool):
         "DELETE FROM transactions",
     ],
 )
-async def test_history_is_append_only(ledger, pool, statement):
+async def test_history_is_append_only(ledger, owner_conn, statement):
     await ledger.wallet(funded=100)  # make sure there is history to tamper with
-    async with pool.connection() as conn:
-        with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
-            await conn.execute(statement)
+    with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
+        await owner_conn.execute(statement)
 
 
 async def test_entry_currency_must_match_account_currency(ledger, pool):
@@ -149,11 +152,10 @@ async def test_database_refuses_to_overdraw_even_without_the_app(ledger, pool):
         "normal_balance = 'debit'",
     ],
 )
-async def test_account_identity_and_totals_cannot_be_rewound(ledger, pool, assignment):
+async def test_account_identity_and_totals_cannot_be_rewound(ledger, owner_conn, assignment):
     wallet = await ledger.wallet(funded=100)
-    async with pool.connection() as conn:
-        with pytest.raises(psycopg.errors.RaiseException):
-            await conn.execute(f"UPDATE accounts SET {assignment} WHERE id = %s", (wallet,))
+    with pytest.raises(psycopg.errors.RaiseException):
+        await owner_conn.execute(f"UPDATE accounts SET {assignment} WHERE id = %s", (wallet,))
 
 
 async def test_reconciliation_detects_drift_between_totals_and_entries(make_database):

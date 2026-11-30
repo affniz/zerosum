@@ -25,6 +25,9 @@ POST /transfers   Idempotency-Key: 6f1c...
 - **A schema that defends itself.** Balance, overdraft, currency and immutability rules are
   enforced by Postgres constraints and triggers, not just application code. The tests
   attack the schema with raw SQL to show it.
+- **Least-privilege database access.** The API connects as a role that can't update or
+  delete history, change what an account is, or switch triggers off. A test pins every
+  table's grants column by column, and the whole suite runs as that role.
 - **Tenant isolation the database enforces.** Every request authenticates with a hashed
   API key and only sees its own tenant's data. Composite foreign keys make cross-tenant
   entries impossible even from raw SQL.
@@ -145,6 +148,7 @@ docker-compose default). Leave it off in production.
 | Two withdrawals race past a balance check | No check in application code. The `UPDATE` takes the row lock, re-reads the latest balance, and a `CHECK (balance >= 0)` constraint rejects the overdraft atomically |
 | Opposing transfers deadlock | Account rows are always locked in sorted-id order |
 | A retry or double-click moves money twice | `INSERT … ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`. Concurrent duplicates wait on the unique index, then replay |
+| A bug or SQL injection in the API rewrites history | The API's database role has no `UPDATE`/`DELETE`/`TRUNCATE` on `entries` or `transactions`, can't disable triggers, and can update only the running totals on `accounts` |
 | One tenant touches another's money | Every query is scoped by tenant, and composite FKs `(account_id, tenant_id, currency)` / `(transaction_id, tenant_id)` reject cross-tenant entries even from raw SQL |
 | A stuck lock or slow query hangs requests | `lock_timeout` 2 s, `statement_timeout` 5 s, idle-in-transaction 10 s and pool-wait 5 s, each mapped to `503` + `Retry-After`. The transaction rolled back, so retrying with the same key is safe |
 | Held funds get spent anyway | The overdraft `CHECK` applies to `available` (posted balance minus pending outflows), so holds and transfers compete for one number |
@@ -228,6 +232,7 @@ src/zerosum/
   migrations/0002_tenants.sql  tenants, API keys, tenant-scoped composite foreign keys
   migrations/0003_holds.sql    pending totals, available balance, holds + state-machine trigger
   migrations/0004_sandbox.sql  sandbox signup log (rate limiting), account listing index
+  migrations/0005_app_role.sql least-privilege zerosum_app role and its exact grants
   service.py                 posting, idempotency, locking, reconciliation
   tenants.py                 tenant + API-key management, cached key authentication
   holds.py                   pending transfers: create, post, void, SKIP LOCKED expiry
@@ -236,9 +241,10 @@ src/zerosum/
   api.py                     FastAPI routes, problem+json errors, metrics endpoint
   schemas.py                 strict request/response models
   metrics.py                 pure-ASGI latency middleware + business counters
-  migrate.py                 forward-only migrations behind an advisory lock
-tests/                       102 tests: API, auth/isolation, holds, idempotency,
-                             concurrency, timeouts, raw-SQL attacks, demo endpoints
+  migrate.py                 forward-only migrations behind an advisory lock;
+                             provisions the API's least-privilege login
+tests/                       127 tests: API, auth/isolation, holds, idempotency,
+                             concurrency, timeouts, raw-SQL attacks, privileges, demo
 scripts/loadtest.py          multi-process load generator + post-run consistency check
 scripts/hot_row_probe.sh     MultiXact / wait-event probe for the hot-account case
 docs/DESIGN.md               decisions, trade-offs, and what I'd build next
@@ -253,6 +259,9 @@ make lint        # ruff check + format check
 make load        # load test, 1,000 wallets
 make load-hot    # load test, 2 wallets (worst-case contention)
 ```
+
+Tests create a throwaway database per session, migrate it as `TEST_DATABASE_URL`'s role
+(which needs `CREATEDB` and `CREATEROLE`), and connect the app as a least-privilege login.
 
 CI (GitHub Actions) runs lint and the full test suite against a Postgres 18 service
 container, and builds the Docker image.

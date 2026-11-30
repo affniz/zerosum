@@ -327,12 +327,12 @@ async def test_other_tenants_cannot_see_or_resolve_holds(app, ledger, http):
         ("DELETE FROM holds WHERE id = %s", "never deleted"),
     ],
 )
-async def test_hold_terms_are_immutable(ledger, pool, statement, message):
+async def test_hold_terms_are_immutable(ledger, owner_conn, statement, message):
+    """As the schema owner: the API's role isn't even granted UPDATE on these columns."""
     wallet = await ledger.wallet(funded=1_000)
     hold = await _created(await ledger.hold(wallet, await ledger.wallet(), 100))
-    async with pool.connection() as conn:
-        with pytest.raises(psycopg.errors.RaiseException, match=message):
-            await conn.execute(statement, (hold["id"],))
+    with pytest.raises(psycopg.errors.RaiseException, match=message):
+        await owner_conn.execute(statement, (hold["id"],))
 
 
 async def test_a_resolved_hold_can_never_change_again(ledger, pool):

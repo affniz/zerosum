@@ -464,6 +464,28 @@ async def _sweep_expired_holds(pool: AsyncConnectionPool, interval_s: float) -> 
         await asyncio.sleep(interval_s)
 
 
+async def _warn_if_privileged(pool: AsyncConnectionPool) -> None:
+    """The guarantees in DESIGN.md §13 assume the API can't switch triggers off. Say so
+    loudly if it's connected as a superuser or as the owner of the ledger tables."""
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT r.rolsuper AS superuser,
+                   pg_has_role(current_user, c.relowner, 'MEMBER') AS owner
+              FROM pg_roles r, pg_class c
+             WHERE r.rolname = current_user AND c.oid = 'entries'::regclass
+            """
+        )
+        row = await cur.fetchone()
+    if row["superuser"] or row["owner"]:
+        log.warning(
+            "connected to Postgres as %s, which %s; it can bypass the ledger's append-only "
+            "triggers. Connect as a member of zerosum_app instead (see APP_DB_USER).",
+            conn.info.user,
+            "is a superuser" if row["superuser"] else "owns the ledger tables",
+        )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
 
@@ -484,6 +506,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             name="zerosum",
         )
         await pool.open(wait=True, timeout=15)
+        await _warn_if_privileged(pool)
         app.state.pool = pool
         app.state.settings = settings
         app.state.authenticator = tenants.ApiKeyAuthenticator(settings.api_key_cache_ttl_s)
